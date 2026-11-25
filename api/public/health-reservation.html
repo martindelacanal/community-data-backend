@@ -143,7 +143,7 @@
           const item = document.createElement('li');
           const service = ['dental', 'vision'].includes(slot.service_key) ? t[slot.service_key] : slot.service_key;
           const time = [formatTime(slot.start_time), formatTime(slot.end_time)].filter(Boolean).join(' – ');
-          item.textContent = [service, formatDate(slot.slot_date), time].filter(Boolean).join(' · ');
+          item.textContent = [slot.medical_service_label?.[lang] || service, formatDate(slot.slot_date), time].filter(Boolean).join(' · ');
           el('slot-list').append(item);
         }
       }

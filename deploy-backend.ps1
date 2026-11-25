@@ -387,6 +387,9 @@ done < <(find api scripts -type f -name '*.js' -print0)
 
 log "Sintaxis JavaScript valida con $(node --version)."
 
+log "Verificando la migracion de turnos medicos de Health Events."
+node scripts/migrateHealthEventMedicalService.js
+
 pm2 restart "$app_name" --update-env --interpreter "$(command -v node)"
 
 ping_ready=0

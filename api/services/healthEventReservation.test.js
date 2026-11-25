@@ -86,6 +86,21 @@ test('expired and checked-in reservations cannot be cancelled, and failed writes
   assert.equal(f.registration.status, 'registered');
 });
 
+test('medical bookings show the selected service in the private reservation and only the generic appointment in confirmation emails', async () => {
+  const f = reservationDatabase();
+  Object.assign(f.slot, { service_key: 'medical', medical_service: 'flu_shot' });
+  const { appointments } = await manageReservation(f.pool, claims, false, () => false);
+  const [appointment] = appointments;
+  for (const [language, label] of [['en', 'Flu Shot'], ['es', 'Vacuna contra la gripe']]) {
+    assert.equal(appointment.medical_service_label[language], label);
+    const { html, text } = buildHealthBeneficiaryConfirmationContent({ language, appointments });
+    assert.ok(!html.includes(label));
+    assert.ok(!text.includes(label));
+    assert.match(text, /Medical/);
+    assert.doesNotMatch(text, /flu_shot/);
+  }
+});
+
 function registrationDatabase(email, existing, previousContact = null) {
   const queries = [];
   return {
