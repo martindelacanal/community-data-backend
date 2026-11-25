@@ -2,6 +2,7 @@
 
 const { createHmac, timingSafeEqual } = require('node:crypto');
 const { hasEventEnded } = require('./healthEventPublicHome');
+const { medicalServiceLabel } = require('../utils/healthMedicalService');
 
 function includesReservationLinks(event, eventEnded = hasEventEnded) {
   return event.enabled === 'Y' && !eventEnded(event);
@@ -29,12 +30,12 @@ function readReservationToken(token, secret = process.env.JWT_SECRET) {
   return timingSafeEqual(Buffer.from(expected), Buffer.from(signed)) ? { id: Number(id), version: Number(version) } : null;
 }
 
-async function readReservationSchedule(db, registrationId) {
+async function readReservationSchedule(db, registrationId, includeMedicalService = false) {
   const [dates] = await db.query(
     "SELECT DATE_FORMAT(event_date, '%Y-%m-%d') AS event_date, priority_service FROM health_event_registration_date WHERE registration_id = ? ORDER BY event_date",
     [registrationId]);
   const [appointments] = await db.query(
-    `SELECT s.service_key, DATE_FORMAT(s.slot_date, '%Y-%m-%d') AS slot_date,
+    `SELECT s.service_key, ${includeMedicalService ? 'a.medical_service,' : ''} DATE_FORMAT(s.slot_date, '%Y-%m-%d') AS slot_date,
             TIME_FORMAT(s.start_time, '%H:%i') AS start_time, TIME_FORMAT(s.end_time, '%H:%i') AS end_time
        FROM health_event_appointment a JOIN health_event_slot s ON s.id = a.slot_id
       WHERE a.registration_id = ? AND a.status = 'booked' ORDER BY s.slot_date, s.start_time, a.id`,
@@ -77,11 +78,18 @@ async function manageReservation(pool, claims, cancel, hasEventEnded) {
       registration.status = 'cancelled';
       canCancel = false;
     }
-    const schedule = registration.status === 'cancelled' ? { dates: [], appointments: [] } : await readReservationSchedule(db, registration.id);
+    const schedule = registration.status === 'cancelled' ? { dates: [], appointments: [] } : await readReservationSchedule(db, registration.id, true);
     await db.commit();
     const { firstname, enabled, ...publicEvent } = event;
+    const appointments = schedule.appointments.map(slot => ({
+      ...slot,
+      medical_service_label: slot.medical_service ? {
+        en: medicalServiceLabel(slot.medical_service, 'en'),
+        es: medicalServiceLabel(slot.medical_service, 'es')
+      } : null
+    }));
     return { status: registration.status, can_cancel: canCancel, participant_firstname: firstname,
-      event: publicEvent, dates: schedule.dates.map(({ event_date }) => ({ event_date })), appointments: schedule.appointments };
+      event: publicEvent, dates: schedule.dates.map(({ event_date }) => ({ event_date })), appointments };
   } catch (error) {
     await db.rollback();
     throw error;

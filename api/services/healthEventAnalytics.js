@@ -262,7 +262,8 @@ async function loadRegistrations(eventId, timezone, eventStartDate) {
                     ORDER BY DATE_FORMAT(sl.slot_date, '%Y-%m-%d') SEPARATOR ', ')
                FROM health_event_appointment a INNER JOIN health_event_slot sl ON sl.id = a.slot_id
                WHERE a.registration_id = r.id AND a.status = 'cancelled') AS cancelled_appointment_days,
-            (SELECT GROUP_CONCAT(CONCAT(sl.service_key, ' ', DATE_FORMAT(sl.slot_date, '%Y-%m-%d'), ' ',
+            (SELECT GROUP_CONCAT(CONCAT(sl.service_key, COALESCE(CONCAT(' (', REPLACE(a.medical_service, '_', ' '), ')'), ''),
+                      ' ', DATE_FORMAT(sl.slot_date, '%Y-%m-%d'), ' ',
                     TIME_FORMAT(sl.start_time, '%H:%i'), ' [', a.status, ']')
                     ORDER BY sl.slot_date, sl.start_time, a.id SEPARATOR ' | ')
                FROM health_event_appointment a INNER JOIN health_event_slot sl ON sl.id = a.slot_id

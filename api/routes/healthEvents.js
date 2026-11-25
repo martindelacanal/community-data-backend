@@ -52,6 +52,9 @@ const healthEventAnalytics = require('../services/healthEventAnalytics');
 const healthEventWristbands = require('../services/healthEventWristbands');
 const { manageReservation, readReservationToken, ReservationError } = require('../services/healthEventReservation');
 const { saveParticipantRegistration } = require('../services/healthEventParticipantRegistration');
+const { medicalServiceRequiredSql } = require('../utils/healthMedicalService');
+const { bookAppointments, readMedicalServiceCounts } = require('../services/healthEventAppointments');
+const { withLegacyMedicalQuestions, decodeLegacyMedicalAnswers } = require('../services/healthMedicalLegacyForm');
 const { VolunteerRegistrationError, volunteerApprovalStatus, requestVolunteerRegistration, reviewVolunteerRegistration } = require('../services/healthEventVolunteerRegistration');
 const { DEFAULT_HEALTH_PASSWORD } = require('../services/healthEventConfirmation');
 const { validateClinicContactEmail } = require('../utils/clinicContactEmail');
@@ -377,12 +380,15 @@ async function fetchSlotsWithBooked(eventId, includeDisabled = false) {
   const [slots] = await mysqlConnection.promise().query(
     `SELECT s.id, s.service_key, s.slot_date, TIME_FORMAT(s.start_time, '%H:%i') AS start_time,
             TIME_FORMAT(s.end_time, '%H:%i') AS end_time, s.capacity, s.enabled,
+            ${medicalServiceRequiredSql} AS requires_medical_service,
             (SELECT COUNT(*) FROM health_event_appointment a
              WHERE a.slot_id = s.id AND a.status = 'booked') AS booked
      FROM health_event_slot s
      WHERE s.health_event_id = ? ${includeDisabled ? '' : 'AND s.enabled = "Y"'}
      ORDER BY s.slot_date ASC, s.start_time ASC`, [eventId]);
-  return slots.map(s => ({ ...s, slot_date: toSqlDateString(s.slot_date) }));
+  return slots.map(s => ({
+    ...s, slot_date: toSqlDateString(s.slot_date), requires_medical_service: Boolean(s.requires_medical_service)
+  }));
 }
 
 /**
@@ -558,34 +564,6 @@ async function syncRegistrationDates(connection, registrationId, items, question
       await connection.query(
         'INSERT INTO health_event_registration_date(registration_id, event_date, priority_service) VALUES (?,?,?)',
         [registrationId, date, priority]);
-    }
-  }
-}
-
-async function bookAppointments(connection, registrationId, appointments, eventId) {
-  for (const appointment of appointments || []) {
-    const slotId = Number.parseInt(appointment.slot_id, 10);
-    if (!Number.isInteger(slotId)) continue;
-    const [slotRows] = await connection.query(
-      'SELECT id, capacity FROM health_event_slot WHERE id = ? AND health_event_id = ? AND enabled = "Y" LIMIT 1 FOR UPDATE', [slotId, eventId]);
-    if (!slotRows.length) {
-      const err = new Error('SLOT_NOT_FOUND');
-      err.code = 'SLOT_NOT_FOUND';
-      err.slot_id = slotId;
-      throw err;
-    }
-    await connection.query(
-      'INSERT INTO health_event_appointment(registration_id, slot_id) VALUES (?,?) \
-       ON DUPLICATE KEY UPDATE status = "booked"', [registrationId, slotId]);
-    if (slotRows[0].capacity != null) {
-      const [countRows] = await connection.query(
-        'SELECT COUNT(*) AS booked FROM health_event_appointment WHERE slot_id = ? AND status = "booked" FOR UPDATE', [slotId]);
-      if (countRows[0].booked > slotRows[0].capacity) {
-        const err = new Error('SLOT_FULL');
-        err.code = 'SLOT_FULL';
-        err.slot_id = slotId;
-        throw err;
-      }
     }
   }
 }
@@ -897,7 +875,9 @@ router.get('/health-events/:slug/forms', async (req, res) => {
     const open = isRegistrationOpen(event);
     const forms = open ? await fetchForms(event.id, audience) : [];
     const slots = open && audience === 'beneficiary' ? await fetchSlotsWithBooked(event.id) : [];
-    res.status(200).json({ event: publicEventShape(event), forms, slots });
+    const displayForms = audience === 'beneficiary' && req.query.medical_service_picker !== 'inline'
+      ? withLegacyMedicalQuestions(forms, slots) : forms;
+    res.status(200).json({ event: publicEventShape(event), forms: displayForms, slots });
   } catch (error) {
     logger.error('GET /health-events/:slug/forms error: ' + error.message);
     res.status(500).json({ error: 'INTERNAL', message: 'Internal server error' });
@@ -924,8 +904,10 @@ router.post('/health-events/:slug/register', async (req, res) => {
 
     const authUser = getOptionalAuthUser(req);
     const account = req.body.account || {};
-    const answers = Array.isArray(req.body.answers) ? req.body.answers : [];
-    const appointments = Array.isArray(req.body.appointments) ? req.body.appointments : [];
+    const { answers, appointments } = decodeLegacyMedicalAnswers(
+      Array.isArray(req.body.answers) ? req.body.answers : [],
+      Array.isArray(req.body.appointments) ? req.body.appointments : []
+    );
 
     const useOwnAccount = authUser && authUser.role === 'beneficiary' && req.body.registering_for !== 'other';
     if (!useOwnAccount && (!validPersonName(account.firstName) || !validPersonName(account.lastName))) {
@@ -1099,6 +1081,9 @@ router.post('/health-events/:slug/register', async (req, res) => {
       try { await connection.rollback(); } catch (e) { /* noop */ }
     }
     if (error.code === 'REGISTRATION_CHANGED') return res.status(409).json({ error: error.code });
+    if (error.code === 'MEDICAL_SERVICE_REQUIRED' || error.code === 'INVALID_MEDICAL_SERVICE') {
+      return res.status(400).json({ error: error.code, slot_id: error.slot_id });
+    }
     if (error.code === 'SLOT_FULL' || error.code === 'SLOT_NOT_FOUND') {
       return res.status(409).json({ error: error.code, slot_id: error.slot_id });
     }
@@ -3151,7 +3136,8 @@ router.get('/health-events/:id(\\d+)/registrations', verifyToken, requireAdmin, 
                  FROM health_event_registration_date d WHERE d.registration_id = r.id) AS dates,
               (SELECT COUNT(*) FROM health_event_scan s
                  WHERE s.registration_id = r.id AND s.scan_type = 'checkin') AS checkins,
-              (SELECT GROUP_CONCAT(CONCAT(sl.service_key, ' ', DATE_FORMAT(sl.slot_date, '%m/%d'), ' ',
+              (SELECT GROUP_CONCAT(CONCAT(sl.service_key, COALESCE(CONCAT(' (', REPLACE(a.medical_service, '_', ' '), ')'), ''),
+                      ' ', DATE_FORMAT(sl.slot_date, '%m/%d'), ' ',
                       TIME_FORMAT(sl.start_time, '%H:%i'), ' [', a.status, ']')
                       ORDER BY sl.slot_date, sl.start_time, a.id SEPARATOR ' | ')
                  FROM health_event_appointment a INNER JOIN health_event_slot sl ON sl.id = a.slot_id
@@ -3220,7 +3206,8 @@ router.get('/health-events/:id(\\d+)/registrations/csv', verifyToken, requireAdm
                  FROM health_event_registration_date d WHERE d.registration_id = r.id) AS dates,
               (SELECT COUNT(*) FROM health_event_scan s
                  WHERE s.registration_id = r.id AND s.scan_type = 'checkin') AS checkins,
-              (SELECT GROUP_CONCAT(CONCAT(sl.service_key, ' ', DATE_FORMAT(sl.slot_date, '%m/%d'), ' ',
+              (SELECT GROUP_CONCAT(CONCAT(sl.service_key, COALESCE(CONCAT(' (', REPLACE(a.medical_service, '_', ' '), ')'), ''),
+                      ' ', DATE_FORMAT(sl.slot_date, '%m/%d'), ' ',
                       TIME_FORMAT(sl.start_time, '%H:%i'), ' [', a.status, ']')
                       ORDER BY sl.slot_date, sl.start_time, a.id SEPARATOR ' | ')
                  FROM health_event_appointment a INNER JOIN health_event_slot sl ON sl.id = a.slot_id
@@ -3333,10 +3320,11 @@ router.get('/health-events/registrations/:registrationId(\\d+)', verifyToken, re
       'SELECT event_date, priority_service FROM health_event_registration_date WHERE registration_id = ? ORDER BY event_date',
       [registrationId]);
     const [appointments] = await mysqlConnection.promise().query(
-      `SELECT sl.service_key, sl.slot_date, TIME_FORMAT(sl.start_time, '%H:%i') AS start_time,
-              TIME_FORMAT(sl.end_time, '%H:%i') AS end_time, a.status
-       FROM health_event_appointment a INNER JOIN health_event_slot sl ON sl.id = a.slot_id
-       WHERE a.registration_id = ? ORDER BY sl.slot_date, sl.start_time`, [registrationId]);
+      `SELECT s.service_key, s.slot_date, TIME_FORMAT(s.start_time, '%H:%i') AS start_time,
+              TIME_FORMAT(s.end_time, '%H:%i') AS end_time, a.status, a.medical_service,
+              ${medicalServiceRequiredSql} AS requires_medical_service
+       FROM health_event_appointment a INNER JOIN health_event_slot s ON s.id = a.slot_id
+       WHERE a.registration_id = ? ORDER BY s.slot_date, s.start_time`, [registrationId]);
     const [answers] = await mysqlConnection.promise().query(
       `SELECT a.question_id, q.name_en AS question_en, q.name_es AS question_es, q.question_type,
               a.answer_text, a.answer_number, a.answer_date, a.other_text,
@@ -3395,7 +3383,9 @@ router.get('/health-events/registrations/:registrationId(\\d+)', verifyToken, re
         zipcode: registration.zipcode
       },
       dates: dates.map(d => ({ event_date: toSqlDateString(d.event_date), priority_service: d.priority_service })),
-      appointments: appointments.map(a => ({ ...a, slot_date: toSqlDateString(a.slot_date) })),
+      appointments: appointments.map(a => ({
+        ...a, slot_date: toSqlDateString(a.slot_date), requires_medical_service: Boolean(a.requires_medical_service)
+      })),
       answers,
       scans,
       assignments
@@ -3796,6 +3786,7 @@ router.get('/health-events/:id(\\d+)/metrics-summary', verifyToken, requireAdmin
        FROM health_event_appointment a INNER JOIN health_event_slot sl ON sl.id = a.slot_id
        WHERE sl.health_event_id = ? AND a.status IN ('booked', 'cancelled')
        GROUP BY sl.service_key, sl.slot_date ORDER BY sl.slot_date`, [id]);
+    const medicalServiceCounts = await readMedicalServiceCounts(mysqlConnection.promise(), id);
     const [checkoutStatus] = await mysqlConnection.promise().query(
       `SELECT st.name_en AS stand_en, st.name_es AS stand_es, o.name_en, o.name_es, COUNT(*) AS total
        FROM health_event_scan_answer sa
@@ -3811,6 +3802,7 @@ router.get('/health-events/:id(\\d+)/metrics-summary', verifyToken, requireAdmin
       scans_per_stand: scansPerStand.map(r => ({ ...r, day: toSqlDateString(r.day) })),
       unique_attendees_per_day: uniquePerDay.map(r => ({ ...r, day: toSqlDateString(r.day) })),
       appointments_per_service: appointmentsPerService.map(r => ({ ...r, slot_date: toSqlDateString(r.slot_date) })),
+      medical_service_counts: medicalServiceCounts.map(r => ({ ...r, slot_date: toSqlDateString(r.slot_date) })),
       checkout_status: checkoutStatus
     });
   } catch (error) {
