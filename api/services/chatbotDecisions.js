@@ -22,6 +22,8 @@ const QUESTIONS = {
       calendar: 'Food pickup dates, venues, cancellations or logistics.',
       articles: 'Find or discuss particular Community articles, stories or tips.',
       resources: 'Find a service or place, e.g. clinics, parks, childcare, libraries.',
+      general_doctor: 'Looking for a doctor without specifying a specialty. Includes I need a doctor or necesito un médico. Excludes symptom advice, health fairs and questions about insurance alone.',
+      specific_doctor: 'Looking for a particular type of clinician, including a specialty named in reply to the assistant, or a city supplied while continuing that search.',
       open_calendar: 'Visit the food distribution calendar page.',
       open_articles: 'Visit the articles landing page.',
       open_resources: 'Visit the community services directory landing page.',
@@ -121,7 +123,9 @@ function createDecisionRouter(http, apiKey) {
     if (!source || ['other','thanks','goodbye','clarify'].includes(source)) return { inputTokens };
     const locality = confidentChoice(answers, 'locality');
     const opening = source.startsWith('open_');
-    const route = opening ? source.slice('open_'.length) : source;
+    const doctorSearch = source === 'general_doctor' || source === 'specific_doctor';
+    const route = doctorSearch ? 'resources' : opening ? source.slice('open_'.length) : source;
+    if (doctorSearch) data.doctorSearch = source === 'general_doctor' ? 'general' : 'specialty';
     if (opening && locality === 'none' && confidentChoice(answers, 'source', 0.9) && confidentChoice(answers, 'policy', 0.9)) {
       return { inputTokens, route, data:{...data, openSection:true}, enrich:false };
     }
@@ -130,7 +134,7 @@ function createDecisionRouter(http, apiKey) {
     const educational = route === 'cooking' || route === 'education';
     if (!educational) data.locationMentioned = locality === 'explicit';
     data.needsLocality = locality === 'nearby' && !educational;
-    return { inputTokens, route, data, enrich: educational || !locality || locality === 'explicit' };
+    return { inputTokens, route, data, enrich: educational || data.doctorSearch === 'specialty' || !locality || locality === 'explicit' };
   };
 }
 

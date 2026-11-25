@@ -9,6 +9,39 @@ const answer = (question, history = [], locale = 'en') => offline.answer({questi
 const turns = (user,assistant) => [{role:'user',content:user},{role:'assistant',content:assistant}];
 const foodHistory = turns('Where are the next food distributions?', 'The distribution calendar lists upcoming pickup dates.');
 
+test('organizational location distinguishes the postal box from sites where people receive services', async () => {
+  for (const [question, serviceArea] of [
+    ['Where are you located?', /16 California counties/],
+    ['¿Dónde se encuentra Bienestar?', /16 condados de California/]
+  ]) {
+    const reply = await answer(question);
+    assert.match(reply.content, serviceArea);
+    assert.match(reply.content, /P\.O\. Box 338, Rancho Cucamonga, CA 91729/);
+    assert.match(reply.content, /community@bienestariswellbeing\.org/);
+    assert.equal(reply.sources[0].url, '/who-we-are');
+    assert.ok(reply.sources.every(isSiteHelpCitation));
+  }
+  for (const question of ['Where is the nearest clinic located?', '¿Dónde se encuentra la distribución de Hemet?']) {
+    assert.equal(siteHelpReply(question, [], 'en'), null, question);
+  }
+});
+
+test('questions about official distribution updates name both channels and link to the calendar', async () => {
+  for (const [question, description] of [
+    ['Where can I receive the most updated information regarding distribution sites and times?', /website and app are updated at the same time/],
+    ['Where can I receive the most updated information regarding distribution cites and times?', /website and app are updated at the same time/],
+    ['¿Dónde puedo ver la información más actualizada sobre las sedes y horarios de distribución?', /sitio web y la app Bienestar Community se actualizan al mismo tiempo/]
+  ]) {
+    const reply = await answer(question);
+    assert.match(reply.content, description);
+    assert.deepEqual(reply.sources.map(source => source.url), ['/calendar']);
+    assert.ok(reply.sources.every(isSiteHelpCitation));
+  }
+  for (const question of ['Where is the next distribution in Hemet?', 'Where can I read the latest clinic information?']) {
+    assert.equal(siteHelpReply(question, [], 'en'), null, question);
+  }
+});
+
 test('a food calendar follow-up explains participant registration and retains the current language',async () => {
   for (const [question,locale,fragment] of [
     ['What do I need to register?','es',/ZIP code/],

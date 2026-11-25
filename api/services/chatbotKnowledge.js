@@ -13,6 +13,7 @@ const ipaddr = require('ipaddr.js');
 const { MAX_TOTAL_CHUNKS } = require('./chatbotLimits');
 const { indexedCandidates, serializedScan } = require('./chatbotSearch');
 const { calendarCountRequest, resolveCountScope, calendarCountReply } = require('./chatbotCalendarCount');
+const { calendarListingReply, classifiedCalendarListing, knownCalendarPlace, approvedDistributionEvidence } = require('./chatbotCalendarListing');
 const { normalize, calendarIntent, resourceIntent, articleIntent, foodPreparationIntent, calendarOverview, searchQuestion, matchesLocation, calendarReply, sectionLinkReply } = require('./chatbotNavigation');
 
 const MAX_BYTES = 10 * 1024 * 1024;
@@ -201,11 +202,13 @@ async function readInternalPages(db, sql, params = []) {
   return rows;
 }
 
-async function calendarRows(db, now = new Date()) {
-  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
+async function calendarRows(db, now = new Date(), range) {
+  const start = range?.start || new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' }).format(now);
+  const endFilter = range?.end ? ' AND ce.date<?' : '';
+  const dates = range?.end ? [start, range.end] : [start];
   const rows = await readInternalPages(db, `SELECT ce.id,ce.location_id,DATE_FORMAT(ce.date,'%Y-%m-%d') date,ce.time,ce.no_distribution,ce.message_en,ce.message_es,
     l.organization,l.community_city,l.address FROM calendar_event ce JOIN location l ON l.id=ce.location_id
-    WHERE ce.enabled='Y' AND l.enabled='Y' AND ce.date>=? AND ce.id>? ORDER BY ce.id LIMIT 200`, [today]);
+    WHERE ce.enabled='Y' AND l.enabled='Y' AND ce.date>=?${endFilter} AND ce.id>? ORDER BY ce.id LIMIT 200`, dates);
   return rows.sort((a, b) => a.date.localeCompare(b.date) || String(a.time).localeCompare(String(b.time)) || a.id - b.id);
 }
 
@@ -274,8 +277,23 @@ function emptyCatalogReply(route, locale, location) {
   }
   return { directAnswer: { ...reply, content: `${message} ${reply.content}` } };
 }
-async function retrieveContext({ db, question, history = [], locale = 'en', location = '', searchTerms = '', route, healthFairListing, calendarCountOnly = false, calendarCountCache, env = process.env, embedder = embed, providerUsage }) {
+async function retrieveContext({ db, question, history = [], locale = 'en', location = '', searchTerms = '', clinicianTerms = '', route, healthFairListing, calendarListing, calendarCountOnly = false, calendarCountCache, env = process.env, embedder = embed, providerUsage }) {
   if (route === 'health_fairs') return healthFairContext(db, location, locale, healthFairListing);
+  const classifiedListing = !calendarListing && !calendarCountOnly && route === 'calendar' && classifiedCalendarListing(question, location);
+  calendarListing ||= classifiedListing;
+  if (calendarListing && route === 'calendar') {
+    if (!calendarListing.explicit && !await knownCalendarPlace(db, calendarListing.place)) return [];
+    const rows = await calendarRows(db, new Date(), calendarListing.range);
+    const reply = calendarListingReply(calendarListing, rows, locale);
+    if (calendarListing.place && !reply.validationSources.length) {
+      const evidence = await approvedDistributionEvidence(db, calendarListing.place);
+      if (evidence.length) {
+        const calendarEvidence = [{...reply.sources[0], text:reply.content}, ...evidence];
+        return {calendarEvidence};
+      }
+    }
+    return {directAnswer:reply};
+  }
   const count = (!route || route === 'calendar') && calendarCountRequest(question);
   if (count) {
     const scope = resolveCountScope(count, history, location);
@@ -307,7 +325,7 @@ async function retrieveContext({ db, question, history = [], locale = 'en', loca
   const wantsResources = route ? route === 'resources' : resourceIntent(search);
   const wantsArticles = route ? route === 'articles' : articleIntent(search);
   const catalog = wantsResources || wantsArticles;
-  const terms = termsFor(search).filter(term => !locationTerms.has(term) && (!foodIntent || !calendarIntent(term))
+  const terms = termsFor(clinicianTerms || search).filter(term => !locationTerms.has(term) && (!foodIntent || !calendarIntent(term))
     && (!catalog || !CATALOG_WORDS.has(term)));
   const internal = await internalContext(db, locale, terms, {
     includeCalendar: wantsCalendar,

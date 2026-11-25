@@ -3,8 +3,43 @@
 const {test} = require('node:test');
 const assert = require('node:assert/strict');
 const {createDecisionRouter} = require('./chatbotDecisions');
+const {createChatbotService} = require('./chatbot');
 
 const choice = (value, confidence = 0.99) => ({type:'choice', choice:value, confidence});
+
+test('doctor requests keep sourced directory results and ask for a specialty in English and Spanish', async () => {
+  for (const [question,language] of [['I need a doctor','en'],['Necesito un médico','es']]) {
+    const section = {id:'navigation:resources',title:'Community resources',url:'/trusted-resources'};
+    const service = createChatbotService({env:{GEMINI_API_KEY:'unit-test-only'},http:{post:async () => ({data:{answers:{
+      policy:choice('allowed'),language:choice(language),source:choice('general_doctor'),locality:choice('none')
+    }}})}});
+    const reply = await service.answer({question,retrieve:async args => {
+      assert.equal(args.route,'resources'); assert.match(args.clinicianTerms,/clinic/);
+      return {directAnswer:{content:'Directory results.',sources:[section],citationIds:[section.id],status:'complete'}};
+    }});
+    assert.match(reply.content,/^Directory results\./);
+    assert.match(reply.content,language==='en'?/another specialty\?$/:/otra especialidad\?$/);
+    assert.deepEqual(reply.sources,[section]);
+  }
+});
+
+test('a specialty reply searches matching services in the user-supplied city and does not ask again', async () => {
+  const {retrieveContext}=require('./chatbotKnowledge');
+  const responses=[{location:'Hemet',searchTerms:'pediatrics pediatrician pediatría pediatra'},
+    {allowed:true,answer:'El directorio incluye Family Center para pediatría.',citationIds:['resource:1:0']}];
+  const generated=(data)=>({data:{candidates:[{finishReason:'STOP',content:{parts:[{text:JSON.stringify(data)}]}}]}});
+  const http={post:async url=>url.endsWith('/decisions')?{data:{answers:{policy:choice('allowed'),language:choice('es'),source:choice('specific_doctor'),locality:choice('explicit')}}}:generated(responses.shift())};
+  const rows=[{id:1,title_english:'Family Center',services:'Pediatrics',city:'Hemet'},
+    {id:2,title_english:'General Center',services:'General health clinic',city:'Hemet'},
+    {id:3,title_english:'Children Center',services:'Pediatrics',city:'Perris'}];
+  const history=[{role:'user',content:'Necesito un médico en Hemet'},
+    {role:'assistant',content:'¿Qué tipo de atención buscas, por ejemplo, medicina general, pediatría u otra especialidad?'}];
+  const reply=await createChatbotService({env:{GEMINI_API_KEY:'unit-test-only'},http}).answer({question:'Pediatría',history,retrieve:args=>{
+    assert.equal(args.location,'Hemet'); assert.equal(args.route,'resources');
+    return retrieveContext({...args,db:{query:async sql=>{assert.match(sql,/FROM trusted_resources/);return [rows];}}});
+  }});
+  assert.deepEqual(reply.citationIds,['resource:1:0']); assert.doesNotMatch(reply.content,/otra especialidad\?/);
+});
 async function classify(question, overrides, history = []) {
   const answers = {policy:choice('allowed'), language:choice('es'), source:choice('calendar'), locality:choice('none'), ...overrides};
   const calls = [];

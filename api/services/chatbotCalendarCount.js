@@ -120,4 +120,4 @@ function calendarCountReply(request, rows, locale) {
   return { content: messages.join(' '), sources, citationIds, validationSources, status: 'complete' };
 }
 
-module.exports = { calendarCountRequest, resolveCountScope, calendarCountReply };
+module.exports = { calendarCountRequest, resolveCountScope, calendarCountReply, matchCountPlace };

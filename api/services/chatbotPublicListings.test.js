@@ -4,6 +4,88 @@ const assert = require('node:assert/strict');
 const {createChatbotService, safeSource} = require('./chatbot');
 const {retrieveContext} = require('./chatbotKnowledge');
 const {healthFairRequest, asksAboutProduceTotal, asksAboutWeeklyProduce, impactReply} = require('./chatbotPublicListings');
+const {calendarListingRequest} = require('./chatbotCalendarListing');
+
+const localEvening = new Date('2026-11-01T02:30:00Z'); // October 31, Los Angeles.
+const november = [
+  {id:1,date:'2026-11-01',time:'09:00',community_city:'Hemet: Community Hall',organization:'Community Hall',address:'10 Main St'},
+  {id:2,date:'2026-11-01',time:'11:00',community_city:'Perris: Food Hub',address:'20 Main St'},
+  {id:3,date:'2026-11-01',time:'14:00',community_city:'San Bernardino: Sierra High School',address:'30 Main St'},
+  {id:4,date:'2026-11-10',no_distribution:1,community_city:'Hemet: Community Hall',address:'10 Main St'},
+  {id:5,date:'2026-12-01',community_city:'Testville: Hemet Club',address:'Hemet Avenue'}
+];
+function listingFixture(rows = november, evidence = []) {
+  const calls = [];
+  return { calls, async query(sql, params) {
+    calls.push({sql,params});
+    if (sql.includes('FROM location')) return [rows];
+    if (sql.includes('FROM chatbot_search')) return [evidence];
+    assert.match(sql,/ce.enabled='Y' AND l.enabled='Y'/);
+    return [rows.filter(row => row.id > params.at(-1) && row.date >= params[0] && (params.length < 3 || row.date < params[1]))];
+  }};
+}
+const listed = (question, db, extra = {}) => retrieveContext({ db, question, route:'calendar',
+  calendarListing:calendarListingRequest(question, extra.history, localEvening), ...extra });
+
+test('calendar filters bilingual city, venue, day and month lookups against the full live schedule', async () => {
+  const db = listingFixture();
+  for (const q of ['Where are the food distributions tomorrow?', '¿Dónde están las distribuciones mañana?',
+    '¿Dónde hay distribuciones mañana?', '¿Dónde entregan comida mañana?', '¿Mañana dónde reparten comida?',
+    'What are the distributions tomorrow?', 'What food distributions are happening tomorrow?', 'What time is the distribution tomorrow?', 'tomorrow', 'mañana']) {
+    const {directAnswer} = await listed(q, db);
+    assert.deepEqual(directAnswer.citationIds,['calendar:1','calendar:2','calendar:3'],q);
+    for (const site of ['Community Hall','Food Hub','Sierra High School']) assert.ok(directAnswer.content.includes(site),q);
+    assert.match(directAnswer.content,/2026-11-01/);
+    assert.doesNotMatch(directAnswer.content,/Hemet Avenue/);
+    assert.equal(directAnswer.sources[0].url,'/calendar');
+  }
+  for (const q of ['Are there distributions tomorrow in Hemet?', 'Will there be a food distribution tomorrow in Hemet?',
+    'When is the next food distribution in Hemet tomorrow?', 'Are you distributing food in Hemet tomorrow?',
+    '¿Me pueden decir cuándo hay distribución de alimentos en Hemet mañana?']) {
+    assert.deepEqual((await listed(q,db)).directAnswer.citationIds,['calendar:1'],q);
+  }
+  for (const q of ['November', 'noviembre', 'distribuciones en noviembre']) {
+    const {directAnswer} = await listed(q,db);
+    assert.deepEqual(directAnswer.citationIds,['calendar:1','calendar:2','calendar:3','calendar:4']);
+    assert.match(directAnswer.content,/No distribution/);
+    assert.doesNotMatch(directAnswer.content,/2026-12/);
+  }
+  const history = [{role:'user',content:'Hemet Distributions'},{role:'assistant',content:'Published dates and sites, California time'}];
+  assert.deepEqual((await listed('What about November?',db,{history})).directAnswer.citationIds,['calendar:1','calendar:4']);
+  const liveDay = calendarListingRequest('tomorrow').range.start;
+  const sites = Array.from({length:12},(_,i)=>({id:i+1,date:liveDay,community_city:'Perris: Site ' + (i+1)}));
+  const classified = await retrieveContext({db:listingFixture(sites),question:'Which sites will be handing out groceries tomorrow in Perris?',
+    route:'calendar',location:'Perris'});
+  assert.equal(classified.directAnswer.validationSources.length,12);
+  assert.match(classified.directAnswer.content,/Perris: Site 12/);
+  for (const q of ['When will you have a distribution in Hemet?', 'Hemet Distributions', 'Hemet', 'Perris',
+    'Sierra High School', 'What time is the distribution at Sierra High School?']) {
+    const request = calendarListingRequest(q, [], localEvening);
+    assert.ok(request?.place,q);
+    const liveDb = listingFixture(november.map(row=>({...row,date:'2099-03-01'})));
+    const answer = (await retrieveContext({db:liveDb,question:q,route:'calendar',calendarListing:request})).directAnswer;
+    assert.ok(answer.content.includes('2099-03-01'),q);
+    assert.ok(!answer.content.includes('Hemet Avenue'),q);
+  }
+});
+
+test('checks named distribution evidence and avoids reading the whole schedule for unrelated bare words', async () => {
+  const db = listingFixture([], [
+    {id:71,source_id:'one',title:'Health centre in Hemet',content:'Hemet. Clinic appointments and vaccines.'},
+    {id:72,source_id:'two',title:'Public food distribution',content:'Hemet food distribution. Published site: 10 Main Street.'},
+    {id:73,source_id:'three',title:'Food distribution',content:'Other City, 15 Second Street.'}
+  ]);
+  const evidence = (await listed('Hemet Distributions',db)).calendarEvidence;
+  assert.deepEqual(evidence.map(s=>s.id),['calendar:current','source:two:72']);
+  assert.match(evidence[1].text,/10 Main Street/);
+  const generic = listingFixture();
+  assert.deepEqual(await listed('diabetes', generic),[]);
+  assert.ok(generic.calls.every(c=>!c.sql.includes('calendar_event')));
+  const empty = (await listed('Will there be a distribution in Unknownville?',listingFixture([]))).directAnswer;
+  assert.match(empty.content,/no published distributions/i);
+  assert.equal(empty.sources[0].url,'/calendar');
+  assert.equal(calendarListingRequest('tomorrow',[{role:'user',content:'How do I register for a health fair?'}],localEvening),null);
+});
 
 const example = {id:71, slug:'sample-fair', name_es:'Feria de salud', name_en:'Health fair',
   start_date:'2099-12-10', end_date:'2099-12-12', timezone:'America/Los_Angeles', community_city:'Example City: Hall',

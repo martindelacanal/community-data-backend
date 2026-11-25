@@ -6,12 +6,20 @@ const pages = {
   volunteer: ['/register/volunteer', 'Registro de voluntariado', 'Volunteer registration'],
   register: ['/register', 'Registro para recibir alimentos', 'Food distribution registration'],
   home: ['/home', 'Inicio de Bienestar Community', 'Bienestar Community home'],
+  about: ['/who-we-are', 'Quiénes somos', 'Who we are'],
+  calendar: ['/calendar', 'Calendario de distribuciones', 'Distribution calendar'],
   contact: ['/contact', 'Formulario de contacto', 'Contact form'],
   recovery: ['/reset-password', 'Recuperación por correo para voluntariado y personal', 'Email recovery for volunteers and staff'],
   android: ['https://play.google.com/store/apps/details?id=com.bienestarcommunity.app', 'Google Play', 'Google Play'],
   ios: ['https://apps.apple.com/ar/app/bienestar-community/id6761124586', 'App Store', 'App Store']
 };
 const replies = {
+  organizationLocation: [['about'],
+    'Bienestar is Well-Being es una organización móvil que trabaja en 16 condados de California. Las actividades se realizan en distintas sedes y no hay una tienda física única. Para correspondencia, la dirección es P.O. Box 338, Rancho Cucamonga, CA 91729. El correo de la organización es community@bienestariswellbeing.org.',
+    'Bienestar is Well-Being is a mobile organization serving 16 California counties. Activities take place at different sites, and there is no single storefront. Our mailing address is P.O. Box 338, Rancho Cucamonga, CA 91729. Our email is community@bienestariswellbeing.org.'],
+  distributionUpdates: [['calendar'],
+    'El sitio web y la app Bienestar Community se actualizan al mismo tiempo. Consulta el calendario de distribuciones en cualquiera de los dos para ver las sedes, los horarios y los cambios de último momento. Ambos son fuentes oficiales.',
+    'The Bienestar Community website and app are updated at the same time. Check the distribution calendar on either one for locations, times and last-minute changes. Both are official sources.'],
   volunteer: [['volunteer'],
     'Abre el formulario de voluntariado, completa los campos indicados, revisa el consentimiento de privacidad y firma la solicitud antes de enviarla.',
     'Open the volunteer registration form, fill in the requested fields, review the privacy consent and sign your application before submitting it.'],
@@ -87,6 +95,16 @@ function previousSubject(history) {
 }
 
 function siteHelpTopic(text, history) {
+  const organization = text.replace(/\bbienestar(?: is well being| community)?\b/g, 'bienestar');
+  if (/^where (?:are you|you are|is (?:bienestar|your organization|your office)) (?:located|based)$/.test(organization)
+    || /^(?:where is bienestar|what(?: is| s) (?:your|bienestar s) (?:mailing |postal )?address|do you have a (?:physical location|storefront))$/.test(organization)
+    || /^donde (?:estan (?:ustedes|ubicad[oa]s)|(?:esta(?: ubicad[oa])?|se (?:ubica|encuentra)|queda) bienestar)$/.test(organization)
+    || /^(?:cual es (?:su direccion(?: postal)?|la direccion(?: postal)? de bienestar)|tienen (?:una sede fisica|un local fisico))$/.test(organization)
+    || (!history.length && /^(?:donde (?:estan|se ubican|se encuentran)|cual es la direccion(?: postal)?)$/.test(organization))) return 'organizationLocation';
+  // A request for the source of updates is different from asking for a specific date or site.
+  const asksForSource = /^(?:where (?:can|do|should) (?:i|we)|where (?:is|are)|how (?:can|do) (?:i|we)|what (?:is|are) the official|(?:en )?donde|en que (?:sitio|pagina|app)|como (?:puedo|podemos)|cual(?:es)? (?:es|son) (?:la|las) fuente)/.test(text);
+  const asksForUpdates = /\b(?:updates?|(?:updated|latest|up to date) (?:information|info|details|schedule|news)|last minute changes|official sources?|actualizaciones?|(?:informacion|datos|calendario) (?:mas )?actualizad[oa]s?|novedades|cambios de (?:ultimo momento|ultima hora)|fuentes? oficiales?)\b/.test(text);
+  if (asksForSource && asksForUpdates && calendarIntent(text)) return 'distributionUpdates';
   if (/^(?:what are the (?:registration|signup) requirements|what is (?:needed|required) for registration|cuales son los requisitos (?:del registro|para (?:registrarme|inscribirme)))$/.test(text)) return previousSubject(history);
   const signup = text.match(registration);
   if (signup) {

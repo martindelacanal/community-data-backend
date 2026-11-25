@@ -48,6 +48,27 @@ test('a bare count following a site count uses the previous verified site instea
   assert.equal(http.calls.length,0);
 });
 
+test('a distribution documented outside the calendar uses its approved source without promising a future date', async () => {
+  const archived = {id:'source:27631e98-ad37-4352-bbea-4efff678659a:1', title:'Hemet distribution announcement', text:'A food distribution took place in Hemet on 2020-11-02.'};
+  const http = provider([
+    {allowed:true, medicalEmergency:false, language:'en', location:'Hemet'},
+    {allowed:true, answer:'The calendar has no matching upcoming date. The announcement describes a past distribution.', citationIds:[archived.id]}
+  ]);
+  let reads = 0;
+  const reply = await createChatbotService({env,http}).answer({
+    question:'When will you have a distribution in Hemet?',
+    retrieve:async request => {
+      reads++;
+      assert.ok(request.calendarListing);
+      return {calendarEvidence:[archived]};
+    }
+  });
+  assert.equal(reads, 1);
+  assert.match(http.calls[1].body.systemInstruction.parts[0].text, /live calendar has no matching entry/i);
+  assert.deepEqual(reply.citationIds, [archived.id]);
+  assert.equal(reply.status, 'complete');
+});
+
 test('a failed local site match shares its live calendar read with the classified lookup for that message only',async()=>{
   const {retrieveContext}=require('./chatbotKnowledge');
   const scope=()=>({allowed:true,medicalEmergency:false,language:'en',location:''});
@@ -399,4 +420,65 @@ test('reuses a confident site-help decision, rechecking low-confidence and conte
   assert.equal(calls,3);
   await decide({question:'confirmed',history:[{role:'user',text:'prior turn'}],fallbackLanguage:'en'});
   assert.equal(calls,4);
+});
+
+test('calendar questions reach the live listing with matching dates, venues and cancellation notices', async t => {
+  const {retrieveContext} = require('./chatbotKnowledge');
+  // It is already Nov 25 UTC, but still Nov 24 in California.
+  t.mock.timers.enable({apis:['Date'], now:new Date('2026-11-25T04:30:00Z')});
+  const venues = [
+    ['Hemet: Sierra High School', '101 School Road'],
+    ['Perris: East Library', '202 Library Lane'],
+    ['Hemet: Market Square', '303 Market Street'],
+    ['Perris: Closed Hall', '404 Hall Avenue']
+  ];
+  const schedule = [
+    ['2026-11-20', 0], ['2026-11-25', 0], ['2026-11-25', 1], ['2026-11-25', 2],
+    ['2026-11-25', 3], ['2026-11-26', 0], ['2026-12-02', 1]
+  ].map(([date, venue], index) => ({
+    id:index + 1, location_id:venue + 1, date, community_city:venues[venue][0],
+    address:venues[venue][1], time:venue === 3 ? '16:30' : '09:00', no_distribution:Number(venue === 3)
+  }));
+  const db = {query:async (sql, params) => {
+    if (/FROM location\s+WHERE/.test(sql)) {
+      return [venues.map(([community_city, address], i) => ({location_id:i + 1, community_city, address}))];
+    }
+    assert.match(sql, /FROM calendar_event/);
+    const [start, end] = params;
+    return [schedule.filter(row => row.date >= start && (typeof end !== 'string' || row.date < end))];
+  }};
+  const service = createChatbotService({env:{}});
+  const ask = (question, locale = 'en') => service.answer({question, locale, retrieve:args => retrieveContext({...args, db})});
+  for (const [question, ids] of [
+    ['When will you have a distribution in Hemet?', [2, 4, 6]],
+    ['Hemet Distributions', [2, 4, 6]],
+    ['Will there be a food distribution tomorrow in Hemet?', [2, 4]],
+    ['What time is the distribution at Sierra High School?', [2, 6]],
+    ['Sierra High School', [2, 6]],
+    ['Perris', [3, 5, 7]]
+  ]) {
+    const reply = await ask(question);
+    assert.deepEqual(reply.citationIds, ids.map(id => 'calendar:' + id), question);
+    assert.equal(reply.model, null);
+    assert.match(reply.content, /09:00/);
+    for (const id of ids) assert.ok(reply.content.includes(schedule[id - 1].address));
+  }
+  for (const [question, locale, wantedLanguage] of [
+    ['tomorrow', 'es', 'en'], ['mañana', 'en', 'es']
+  ]) {
+    const reply = await ask(question, locale);
+    assert.equal(reply.locale, wantedLanguage);
+    assert.deepEqual(reply.citationIds, ['calendar:2', 'calendar:3', 'calendar:4', 'calendar:5']);
+    for (const [,address] of venues) assert.ok(reply.content.includes(address));
+    assert.match(reply.content, wantedLanguage === 'en' ? /no distribution/i : /sin reparto/i);
+    assert.doesNotMatch(reply.content, /16:30|2026-11-26/);
+  }
+  for (const [question, locale, wantedLanguage] of [
+    ['November', 'es', 'en'], ['noviembre', 'en', 'es']
+  ]) {
+    const reply = await ask(question, locale);
+    assert.equal(reply.locale, wantedLanguage);
+    assert.deepEqual(reply.citationIds, schedule.slice(0, 6).map(row => 'calendar:' + row.id));
+    assert.doesNotMatch(reply.content, /2026-12-02/);
+  }
 });
