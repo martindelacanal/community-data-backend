@@ -265,10 +265,13 @@ async function sourceFixture({sourceCount=0,chunkCount=0,chunksPerSource=2,concu
     rollback:async()=>{rollbacks++;sourceCount=concurrentSourceCount??initialSourceCount;chunkCount=initialChunkCount;sources.clear();},
     release:()=>{}
   })};
-  const knowledge={ingestSource:async input=>{
+  const {ingestSource,uploadedFileKind}=require('../services/chatbotKnowledge');
+  const knowledge={uploadedFileKind,ingestSource:async input=>{
     ingestions++;
     if(ingestWait)await ingestWait();
-    return{title:'Nutrition reference',kind:input.file?'pdf':'url',url:input.url,filename:input.file?.originalname,
+    const kind=input.file?uploadedFileKind(input.file):'url';
+    if(kind==='text')return ingestSource(input,{embedder:async pieces=>pieces.map(()=>[.1,.2])});
+    return{title:'Nutrition reference',kind,url:input.url,filename:input.file?.originalname,
       chunks:Array.from({length:chunksPerSource},(_,i)=>({text:`Nutrition passage ${i}`,embedding:[.1,.2]}))};
   }};
   const app=express();app.use(express.json());app.use('/api/chatbot',createChatbotRouter({pool:db,env,knowledge}));
@@ -277,6 +280,7 @@ async function sourceFixture({sourceCount=0,chunkCount=0,chunksPerSource=2,concu
   const headers={Authorization:`Bearer ${token()}`};
   return{calls,sources,stats:()=>({sourceCount,chunkCount,ingestions,commits,rollbacks}),
     list:()=>fetch(`${base}/admin/sources`,{headers}),
+    reindex:id=>fetch(`${base}/admin/sources/${id}/reindex`,{method:'POST',headers}),
     create:(body={url:'https://www.cdc.gov/nutrition/'})=>fetch(`${base}/admin/sources`,{
       method:'POST',headers:body instanceof FormData?headers:{...headers,'Content-Type':'application/json'},
       body:body instanceof FormData?body:JSON.stringify(body)
@@ -306,6 +310,48 @@ test('PDF uploads use the same expanded capacity as URLs',async()=>{
     const response=await f.create(form),data=await response.json();
     assert.equal(response.status,201);assert.equal(data.source.kind,'pdf');
     assert.equal(data.source.filename,'reference.pdf');assert.equal(f.stats().sourceCount,501);
+    const reindex=await f.reindex(data.source.id);
+    assert.equal(reindex.status,400);assert.equal((await reindex.json()).error,'chatbot_pdf_reupload_required');
+  }finally{await f.close();}
+});
+
+test('admin TXT uploads persist searchable chunks and require a new upload to reindex',async()=>{
+  const f=await sourceFixture();
+  try{
+    for(const type of ['text/plain','application/octet-stream']){
+      const form=new FormData();
+      const reference='Guía aprobada para el equipo de Bienestar. El personal puede consultar los recursos del centro comunitario.';
+      form.append('file',new Blob([reference],{type}),'guia.TXT');
+      const response=await f.create(form);
+      const {source}=await response.json();
+      assert.equal(response.status,201);
+      assert.equal(source.kind,'text');
+      assert.equal(source.filename,'guia.TXT');
+      assert.equal(source.url,null);
+      assert.ok(f.calls.some(call=>call.sql.startsWith('INSERT INTO chatbot_chunk')&&call.params[0][0][2]===reference));
+      assert.ok(f.calls.some(call=>call.sql.startsWith('INSERT INTO chatbot_search')&&call.params[0]===source.id));
+      const reindex=await f.reindex(source.id);
+      assert.equal(reindex.status,400);
+      assert.equal((await reindex.json()).error,'chatbot_text_reupload_required');
+    }
+    const listing=await (await f.list()).json();
+    assert.equal(listing.items.filter(source=>source.kind==='text').length,2);
+    assert.equal(f.stats().ingestions,2);
+  }finally{await f.close();}
+});
+
+test('incompatible TXT media types are rejected before ingestion and release their reservations',async()=>{
+  const f=await sourceFixture();
+  try{
+    for(let i=0;i<3;i++){
+      const form=new FormData();
+      form.append('file',new Blob(['example'],{type:'image/png'}),'sample.txt');
+      const response=await f.create(form);
+      assert.equal(response.status,400);
+      assert.equal((await response.json()).error,'chatbot_invalid_text');
+    }
+    assert.equal(f.stats().ingestions,0);
+    assert.equal(f.stats().commits,0);
   }finally{await f.close();}
 });
 

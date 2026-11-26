@@ -8,9 +8,9 @@ const { fork } = require('node:child_process');
 const axios = require('axios');
 const { observeProvider } = require('./chatbotProviderUsage');
 const cheerio = require('cheerio');
-const { healthFairContext } = require('./chatbotPublicListings');
+const { healthFairContext, publishedOrganizationSources } = require('./chatbotPublicListings');
 const ipaddr = require('ipaddr.js');
-const { MAX_TOTAL_CHUNKS } = require('./chatbotLimits');
+const { MAX_TOTAL_CHUNKS, MAX_SOURCE_CHUNKS } = require('./chatbotLimits');
 const { indexedCandidates, serializedScan } = require('./chatbotSearch');
 const { calendarCountRequest, resolveCountScope, calendarCountReply } = require('./chatbotCalendarCount');
 const { calendarListingReply, classifiedCalendarListing, knownCalendarPlace, approvedDistributionEvidence } = require('./chatbotCalendarListing');
@@ -20,11 +20,44 @@ const MAX_BYTES = 10 * 1024 * 1024;
 const MAX_TEXT = 1000000;
 const EMBEDDING_MODEL = 'gemini-embedding-001';
 function fail(code, status = 400) { return Object.assign(new Error(code), { code, status }); }
+function cleanWhitespace(text) {
+  return text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').replace(/[ \t]+/g, ' ').replace(/ *\n\s*/g, '\n').trim();
+}
 function plain(value) {
-  const $ = cheerio.load(String(value || ''));
-  $('script,style,noscript,iframe,svg,nav,footer,header,form,[hidden]').remove();
-  $('br,p,div,li,h1,h2,h3,h4,tr,section').append('\n');
-  return $.root().text().replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').replace(/[ \t]+/g, ' ').replace(/\n\s*\n/g, '\n').trim();
+  const raw = String(value || '');
+  if (!/[<&]/.test(raw)) return cleanWhitespace(raw);
+  const $ = cheerio.load(raw);
+  const disclosurePanels = new Set();
+  $('button[aria-expanded][aria-controls],[role="button"][aria-expanded][aria-controls]').each((_, el) => {
+    if ($(el).closest('[hidden],[aria-hidden="true"],nav,footer,form,template').length) return;
+    for (const id of $(el).attr('aria-controls').trim().split(/\s+/)) if (id) disclosurePanels.add(id);
+  });
+  // Collapsed answers that a visible button can open belong to the public page.
+  $('[id][hidden],[id][aria-hidden="true"]').each((_, el) => {
+    if (disclosurePanels.has(el.attribs.id)) $(el).removeAttr('hidden').removeAttr('aria-hidden');
+  });
+  $('head,script,style,noscript,iframe,svg,nav,footer,form,template,[hidden],[aria-hidden="true"]').remove();
+  $('header').filter((_, el) => !$(el).parents('main,article,section,[role="main"]').length).remove();
+  $('br').replaceWith('\n');
+  $('p,div,li,h1,h2,h3,h4,h5,h6,section,article,summary,details,dt,dd,blockquote,figcaption,button[aria-expanded]').before('\n').after('\n');
+  // Repeat simple column headings with each record so a retrieved row remains
+  // meaningful when its table spans multiple search fragments.
+  $('table').get().reverse().forEach(table => {
+    const rows = $(table).find('tr').filter((_, row) => $(row).closest('table')[0] === table).get();
+    const first = $(rows[0]).children('th,td');
+    const headings = first.length && first.filter('th').length === first.length &&
+      !$(table).find('[colspan],[rowspan]').length ? first.map((_, el) => $(el).text().replace(/\s+/g, ' ').trim()).get() : [];
+    for (const [index, row] of rows.entries()) {
+      const cells = $(row).children('td,th');
+      const values = cells.map((i, el) => {
+        const cell = $(el).text().replace(/\s+/g, ' ').trim();
+        const heading = index && headings.length === cells.length && headings[i];
+        return heading && heading.length <= 100 ? heading + ': ' + cell : cell;
+      }).get();
+      $(row).replaceWith($('<div>').text('\n' + values.join(' | ') + '\n'));
+    }
+  });
+  return cleanWhitespace($.root().text());
 }
 function publicAddress(address) {
   try {
@@ -98,7 +131,12 @@ function splitText(text, size = 1400, overlap = 180) {
   const chunks = [];
   for (let start = 0; start < text.length;) {
     let end = Math.min(start + size, text.length);
-    if (end < text.length) { const boundary = text.lastIndexOf(' ', end); if (boundary > start + size / 2) end = boundary; }
+    if (end < text.length) {
+      const window = text.slice(start, end + 1);
+      const line = window.lastIndexOf('\n');
+      const boundary = line >= size * .8 ? line : Math.max(line, window.lastIndexOf(' '));
+      if (boundary > size / 2) end = start + boundary;
+    }
     const value = text.slice(start, end).trim(); if (value) chunks.push(value);
     if (end === text.length) break;
     start = end - overlap;
@@ -124,30 +162,67 @@ async function embed(texts, taskType, env = process.env, http = axios, providerU
   }
   return result;
 }
+function uploadedFileKind(file) {
+  if (/\.txt$/i.test(file.originalname || '')) {
+    return ['', 'text/plain', 'application/octet-stream'].includes(file.mimetype || '') ? 'text' : null;
+  }
+  return file.mimetype === 'application/pdf' ? 'pdf' : null;
+}
+function uploadedText(buffer) {
+  let value;
+  try { value = new TextDecoder('utf-8', {fatal:true}).decode(buffer); }
+  catch { throw fail('chatbot_invalid_text'); }
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value) || /^%PDF-/i.test(value)) throw fail('chatbot_invalid_text');
+  return value.replace(/\r\n?/g, '\n');
+}
+function chunkTextFile(text) {
+  const size = 1400;
+  const chunks = [];
+  let current = '';
+  // Keep an editor's short FAQ or site description together. A single long
+  // section uses the same bounded, overlapping fragments as other sources.
+  for (const paragraph of text.split(/\n(?:[^\S\n]*\n)+/)) {
+    const block = paragraph.trim();
+    if (!block) continue;
+    if (current && current.length + block.length + 2 > size) {
+      chunks.push(current);
+      current = '';
+    }
+    if (block.length > size) chunks.push(...splitText(block, size));
+    else current += (current ? '\n\n' : '') + block;
+  }
+  if (current) chunks.push(current);
+  return chunks;
+}
 async function ingestSource({ file, url, title }, { env = process.env, fetcher = fetchPage, embedder = embed } = {}) {
-  let buffer, type, sourceUrl = null, filename = null, detectedTitle;
+  let buffer, type, uploadKind, sourceUrl = null, filename = null, detectedTitle;
   if (file) {
     if (url || !Buffer.isBuffer(file.buffer) || file.buffer.length > MAX_BYTES) throw fail('chatbot_source_too_large', 413);
-    buffer = file.buffer; type = 'application/pdf'; filename = path.basename(file.originalname || 'document.pdf').slice(0, 255);
+    uploadKind = uploadedFileKind(file);
+    if (!uploadKind) throw fail(/\.txt$/i.test(file.originalname || '') ? 'chatbot_invalid_text' : 'chatbot_invalid_pdf');
+    buffer = file.buffer;
+    type = uploadKind === 'text' ? 'text/plain' : 'application/pdf';
+    filename = path.basename(file.originalname || 'document.pdf').slice(0, 255);
   } else {
     const page = await fetcher(url); ({ buffer, type } = page); sourceUrl = page.url;
   }
   let text, pages;
   if (type === 'application/pdf') { const pdf = await extractPdf(buffer); text = pdf.text; pages = pdf.pages; }
-  else if (type === 'text/plain') text = buffer.toString('utf8');
+  else if (type === 'text/plain') text = uploadKind === 'text' ? uploadedText(buffer) : buffer.toString('utf8');
   else {
     const $ = cheerio.load(buffer.toString('utf8'));
     detectedTitle = $('h1').first().text() || $('title').text();
-    const main = $('main,article,[role="main"]').first();
-    text = plain(main.length ? main.html() : $.html());
+    const main = $('main,[role="main"]').filter((_, el) => !$(el).parents('main,[role="main"]').length);
+    text = plain(main.length ? main.map((_, el) => $.html(el)).get().join('\n') : $.html());
   }
   text = String(text || '').trim();
-  if (text.length < 80) throw fail('chatbot_source_no_text');
+  if (text.length < (uploadKind === 'text' ? 1 : 80)) throw fail('chatbot_source_no_text');
   if (text.length > MAX_TEXT) throw fail('chatbot_source_too_large', 413);
-  const pieces = splitText(text);
+  const pieces = uploadKind === 'text' ? chunkTextFile(text) : splitText(text);
+  if (pieces.length > MAX_SOURCE_CHUNKS) throw fail('chatbot_source_too_large', 413);
   const vectors = await embedder(pieces, 'RETRIEVAL_DOCUMENT', env);
   return { title: plain(title || detectedTitle || filename || new URL(sourceUrl).hostname).slice(0, 200),
-    kind: type === 'application/pdf' ? 'pdf' : 'url', url: sourceUrl, filename,
+    kind: uploadKind || (type === 'application/pdf' ? 'pdf' : 'url'), url: sourceUrl, filename,
     sha256: crypto.createHash('sha256').update(buffer).digest('hex'),
     chunks: pieces.map((content, index) => ({ text: content, embedding: vectors[index] })),
     metadata: { pages: pages || null, characters: text.length, bytes: buffer.length,
@@ -277,7 +352,7 @@ function emptyCatalogReply(route, locale, location) {
   }
   return { directAnswer: { ...reply, content: `${message} ${reply.content}` } };
 }
-async function retrieveContext({ db, question, history = [], locale = 'en', location = '', searchTerms = '', clinicianTerms = '', route, healthFairListing, calendarListing, calendarCountOnly = false, calendarCountCache, env = process.env, embedder = embed, providerUsage }) {
+async function retrieveContext({ db, question, history = [], locale = 'en', location = '', searchTerms = '', clinicianTerms = '', route, healthFairListing, calendarListing, calendarCountOnly = false, calendarCountCache, env = process.env, embedder = embed, publicFetcher, providerUsage }) {
   if (route === 'health_fairs') return healthFairContext(db, location, locale, healthFairListing);
   const classifiedListing = !calendarListing && !calendarCountOnly && route === 'calendar' && classifiedCalendarListing(question, location);
   calendarListing ||= classifiedListing;
@@ -327,7 +402,9 @@ async function retrieveContext({ db, question, history = [], locale = 'en', loca
   const catalog = wantsResources || wantsArticles;
   const terms = termsFor(clinicianTerms || search).filter(term => !locationTerms.has(term) && (!foodIntent || !calendarIntent(term))
     && (!catalog || !CATALOG_WORDS.has(term)));
-  const internal = await internalContext(db, locale, terms, {
+  const internal = route === 'organization'
+    ? (await publishedOrganizationSources(locale, publicFetcher)).map(block => ({...block, score:1}))
+    : await internalContext(db, locale, terms, {
     includeCalendar: wantsCalendar,
     includeResources: !wantsCalendar && !foodIntent && (!wantsArticles || wantsResources) && route !== 'education',
     includeArticles: !wantsCalendar && (!wantsResources || wantsArticles), location
@@ -411,5 +488,5 @@ async function retrieveContext({ db, question, history = [], locale = 'en', loca
     ...[...internal, ...external].filter(c => c.score > 0 && !ids.has(c.id)).sort((a, b) => b.score - a.score)]);
 }
 
-module.exports = { MAX_BYTES, MAX_TEXT, ingestSource, retrieveContext, publicAddress, validateUrl, fetchPage,
+module.exports = { MAX_BYTES, MAX_TEXT, uploadedFileKind, ingestSource, retrieveContext, publicAddress, validateUrl, fetchPage,
   splitText, plain, embed, cosine, termsFor, internalContext, extractPdf, calendarRows };

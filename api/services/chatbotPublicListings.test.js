@@ -3,8 +3,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {createChatbotService, safeSource} = require('./chatbot');
 const {retrieveContext} = require('./chatbotKnowledge');
-const {healthFairRequest, asksAboutProduceTotal, asksAboutWeeklyProduce, impactReply} = require('./chatbotPublicListings');
-const {calendarListingRequest} = require('./chatbotCalendarListing');
+const {healthFairRequest, asksAboutProduceTotal, asksAboutWeeklyProduce, impactReply,
+  publishedOrganizationSources, isPublishedOrganizationCitation} = require('./chatbotPublicListings');
+const {calendarListingRequest, classifiedCalendarListing} = require('./chatbotCalendarListing');
 
 const localEvening = new Date('2026-11-01T02:30:00Z'); // October 31, Los Angeles.
 const november = [
@@ -87,6 +88,43 @@ test('checks named distribution evidence and avoids reading the whole schedule f
   assert.equal(calendarListingRequest('tomorrow',[{role:'user',content:'How do I register for a health fair?'}],localEvening),null);
 });
 
+test('calendar follow-ups can change the city or site while preserving the requested day', async () => {
+  const db = listingFixture();
+  const history = [{role:'user',content:'Where are the distributions tomorrow?'},
+    {role:'assistant',content:'Published dates and sites, California time'}];
+  for (const [question, id] of [['And in Hemet?',1], ['¿Y en Perris?',2], ['What about Sierra High School?',3], ['Hemet',1]]) {
+    const {directAnswer} = await listed(question,db,{history});
+    assert.deepEqual(directAnswer.citationIds, ['calendar:' + id],question);
+  }
+  const next = [...history, {role:'user',content:'What about Hemet?'}, {role:'assistant',content:'Published dates and sites, California time'}];
+  assert.deepEqual((await listed('And November?',db,{history:next})).directAnswer.citationIds, ['calendar:1','calendar:4']);
+  const clinic = [{role:'user',content:'Find clinics tomorrow'}, {role:'assistant',content:'Which city or ZIP code?'}];
+  assert.equal(calendarListingRequest('What about Perris?', clinic, localEvening), null);
+});
+
+test('conversational schedule questions about a city or venue return every matching pickup', async () => {
+  const sites = Array.from({length:12},(_,i)=>({id:i+1,date:'2099-01-01',community_city:'Perris: Site ' + (i+1)}));
+  const db = listingFixture([...sites, {id:13,date:'2099-01-01',community_city:'Hemet: Sierra High School'},
+    {id:14,date:'2099-01-01',community_city:'El Monte: Food Hub'}]);
+  const ask = question => createChatbotService({env:{}}).answer({question, retrieve:args => retrieveContext({...args, db})});
+  for (const question of ['When can I pick up groceries in Perris?', '¿Cuándo puedo recoger alimentos en Perris?']) {
+    const reply = await ask(question);
+    assert.equal(reply.validationSources.length,12,question);
+    assert.match(reply.content,/Perris: Site 12/);
+    assert.doesNotMatch(reply.content,/Hemet/);
+  }
+  assert.deepEqual((await ask('What time are you distributing food at Sierra High School?')).citationIds,['calendar:13']);
+  assert.deepEqual((await ask('¿Cuándo hay repartos en El Monte?')).citationIds,['calendar:14']);
+  for (const question of ['Which sites will be handing out groceries in Perris?', '¿En qué fechas van a repartir comida en Perris?']) {
+    const {directAnswer} = await retrieveContext({db,question,route:'calendar',location:'Perris'});
+    assert.equal(directAnswer.validationSources.length,12,question);
+  }
+  for (const question of ['Where do I register for pickups in Perris?', 'How much food is available in Perris?',
+    'Which sites have vegetarian boxes in Perris?', 'What dates are available on weekends in Perris?']) {
+    assert.equal(classifiedCalendarListing(question,'Perris'),null,question);
+  }
+});
+
 const example = {id:71, slug:'sample-fair', name_es:'Feria de salud', name_en:'Health fair',
   start_date:'2099-12-10', end_date:'2099-12-12', timezone:'America/Los_Angeles', community_city:'Example City: Hall',
   address:'123 Example St, 00000', internal_note:'private'};
@@ -141,4 +179,68 @@ test('cumulative food figures stay separate from weekly, personal and third-part
   assert.equal(answer.model,null);
   assert.match(answer.content,/per week/);
   assert.doesNotMatch(answer.content,/\d/);
+});
+
+test('both classifiers ground organizational questions in the published language and approved library', async () => {
+  const libraryId = 'aa125f51-ba38-4412-a45e-73b8e39dc88e';
+  const libraryRow = {id:14,source_id:libraryId,title:'Bienestar partnership notes',content:'Bienestar partners with area farms.', embedding:null};
+  for (const [language, question, decisions] of [
+    ['en','How did Bienestar get started?',true], ['es','¿Cómo comenzó la organización Bienestar?',false]
+  ]) {
+    const story = language === 'en' ? 'Our story began with local volunteers.' : 'La organización comenzó con voluntarios locales.';
+    const publicFetcher = async url => {
+      assert.equal(url,'https://bienestarcommunity.org/assets/i18n/'+language+'.json');
+      return {ok:true,json:async()=>({who_we_are_our_story_p1:story,who_we_are_our_story_p2:'Community history.',
+        who_we_are_our_story_p3:'Volunteer work.',who_we_are_our_story_p4:'Goals.',who_we_are_volunteers_description:'Community partners.',
+        who_we_are_our_story_highlight:'Milestone.',admin_screen:'EXCLUDED',who_we_are_stories_error:'EXCLUDED'})};
+    };
+    const db = {query:async (sql, params) => {
+      assert.match(sql,/s\.enabled=1 AND s\.status='ready'/);
+      if (sql.includes('FROM chatbot_search')) {
+        assert.match(params[0],/bienestar/);
+        return [[{chunk_id:libraryRow.id,source_id:libraryId}]];
+      }
+      assert.match(sql,/c.id IN \(\?\)/);
+      return [[libraryRow]];
+    }};
+    const generated = data => ({data:{candidates:[{finishReason:'STOP',content:{parts:[{text:JSON.stringify(data)}]}}]}});
+    const http = {post:async (url,body) => {
+      if (url.endsWith('/decisions')) {
+        assert.ok(body.questions.source.criteria.organization);
+        const choice = value => ({type:'choice',choice:value,confidence:.99});
+        return {data:{answers:{policy:choice('allowed'),source:choice('organization'),language:choice(language),locality:choice('none')}}};
+      }
+      const input = JSON.parse(body.contents[0].parts[0].text);
+      if (!input.SOURCE_DATA) return generated({allowed:true,medicalEmergency:false,language,organizationInfo:true,
+        location:'',searchTerms:'bienestar partnership historia',doctorSearch:'none'});
+      const sources = input.SOURCE_DATA;
+      assert.deepEqual(sources.slice(0,4).map(source => source.url),Array(4).fill('/who-we-are'));
+      assert.ok(sources[0].text.includes(story));
+      assert.match(sources[1].text,/Volunteer work/);
+      assert.match(sources[2].text,/Goals/);
+      assert.match(sources[3].text,/Milestone/);
+      assert.doesNotMatch(JSON.stringify(sources),/EXCLUDED/);
+      assert.equal(sources[4].id,'source:'+libraryId+':14');
+      return generated({allowed:true,answer:story,citationIds:[sources[0].id,sources[4].id]});
+    }};
+    const service = createChatbotService({env:{GEMINI_API_KEY:'test-only',CHATBOT_DECISIONS_ENABLED:String(decisions)},http});
+    const reply = await service.answer({question,retrieve:args => {
+      assert.equal(args.route,'organization');
+      return retrieveContext({...args,db,publicFetcher,embedder:async()=>[[]]});
+    }});
+    assert.equal(reply.content,story);
+    assert.equal(reply.locale,language);
+    assert.deepEqual(reply.sources.map(source=>source.id),['site-help:about','source:'+libraryId+':14']);
+    assert.ok(isPublishedOrganizationCitation(reply.sources[0]));
+  }
+});
+
+test('unpublished fields, malformed public text and unofficial page destinations cannot become organization evidence', async () => {
+  const publicFetcher = async () => ({ok:true,json:async()=>({who_we_are_our_story_p1:'<script>test</script>',
+    who_we_are_our_story_p2:42,who_we_are_our_story_p3:'https://example.org',who_we_are_our_story_p4:'x'.repeat(901),
+    unknown_page_key:'Not an approved paragraph.'})});
+  assert.deepEqual(await publishedOrganizationSources('es',publicFetcher),[]);
+  assert.deepEqual(await publishedOrganizationSources('en',async()=>{throw Error('offline')}),[]);
+  assert.equal(isPublishedOrganizationCitation({id:'organization:goals',url:'/admin'}),false);
+  assert.equal(isPublishedOrganizationCitation({id:'unknown',url:'/who-we-are'}),false);
 });

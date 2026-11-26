@@ -44,6 +44,9 @@ function calendarListingRequest(question, history = [], now = new Date()) {
     .replace(/^(?:could you tell me|can you tell me|(?:me )?(?:pueden|puedes|podrias|podes) decir(?:me)?|quisiera saber) /, '')
     .replace(/^what ((?:food )?distributions?) (?:are (?:happening|scheduled)|will (?:take place|happen))\b/, '$1')
     .replace(/\b(?:are you|will you be|do you) (?:distribut(?:ing|e)|giv(?:ing|e) (?:out|away)|hand(?:ing)? out) (?:food|groceries)\b/, 'distributions')
+    .replace(/^(when|where|what time) (?:can|do) (?:i|we) (?:pick up|collect) (?:food|groceries|produce)\b/, '$1 distributions')
+    .replace(/^what time distributions\b/, 'when distributions')
+    .replace(/^(cuando|donde|a que hora) (?:puedo|podemos) (?:recoger|retirar) (?:comida|alimentos|despensas)\b/, '$1 distribuciones')
     .replace(/\b(?:reparten|repartiran|distribuyen|distribuiran|entregan|entregaran) (?:comida|alimentos|despensas)\b/, 'distribuciones');
   const period = PERIOD.exec(text);
   const range = period && calendarPeriod(period[1], period[2], now);
@@ -57,7 +60,7 @@ function calendarListingRequest(question, history = [], now = new Date()) {
     lastReply.sources?.some(s => s.id === 'calendar:current') ||
     /^(?:published dates and sites|fechas y sedes publicadas)/.test(normalize(lastReply.content || lastReply.text)))));
   if (listing) {
-    const place = (listing[1] || '').replace(/^(?:(?:the )?city of |(?:la )?ciudad de |the |la |el )/, '');
+    const place = (listing[1] || '').replace(/^(?:(?:the )?city of |(?:la )?ciudad de |the )/, '');
     if ((!place && !range) || (place && !placeName(place))) return null;
     return { place, range, explicit: true };
   }
@@ -66,17 +69,15 @@ function calendarListingRequest(question, history = [], now = new Date()) {
   // A date or proper name may stand alone. Keep a follow-up to another topic
   // with that topic, and require an exact published city/site match for a bare name.
   if (previous && !inCalendar) return null;
+  const previousRequest = inCalendar && calendarListingRequest(previous, history.slice(0, history.lastIndexOf(lastUser)), now);
   if ((!text || /^(?:what about|how about|and|y|y que tal|que tal)$/.test(text)) && range) {
-    let place = '';
-    if (inCalendar) {
-      const previousIndex = history.lastIndexOf(lastUser);
-      place = calendarListingRequest(previous, history.slice(0, previousIndex), now)?.place || '';
-    }
-    return { place, range, explicit: true };
+    return { place: previousRequest?.place || '', range, explicit: true };
   }
+  // “And in Perris?” replaces the place, retaining the day or month under discussion.
+  if (inCalendar) text = text.replace(/^(?:(?:what about|how about|and|y que tal|que tal|y) )?(?:in |at |en )?/, '');
   if ((inCalendar || text.split(' ').length === 1 || /^[\p{Lu}][\p{L}'’-]*(?: (?:[\p{Lu}][\p{L}'’-]*|de|of|the)){0,7}[?.!]?$/u.test(question.trim()) ||
       /\b(?:school|escuela|highschool)\b/.test(text)) &&
-      placeName(text)) return { place: text, range, explicit: false };
+      placeName(text)) return { place: text, range: range || previousRequest?.range || null, explicit: false };
   return null;
 }
 
@@ -121,10 +122,10 @@ function classifiedCalendarListing(question, location) {
   const place = normalize(location);
   if (place && place === text) return { place, explicit:true };
   const date = PERIOD.exec(text);
-  if (!date) return null;
-  const range = calendarPeriod(date[1], date[2], new Date());
-  if (!range) return null;
-  let rest = (text.slice(0, date.index) + ' ' + text.slice(date.index + date[0].length)).trim();
+  if (!date && (!place || !/\b(?:when|where|which|times?|dates?|sites?|locations?|cuando|donde|sedes?|horarios?|fechas?)\b/.test(text))) return null;
+  const range = date && calendarPeriod(date[1], date[2], new Date());
+  if (date && !range) return null;
+  let rest = date ? (text.slice(0, date.index) + ' ' + text.slice(date.index + date[0].length)).trim() : text;
   if (place) rest = (' ' + rest + ' ').replace(' ' + place + ' ', ' ').trim();
   const scheduleWords = /\b(?:what|which|when|where|are|is|am|i|we|you|can|could|do|does|to|go|get|pick|up|at|the|be|will|in|on|for|us|my|there|any|all|of|and|places?|locations?|sites?|venues?|hours?|times?|days?|dates?|scheduled|take|taking|place|available|holding|held|happening|offering|giving|handing|out|free|fresh|food|groceries|produce|distributions?|distribute|distributing|pickups?|please|list|show|me|que|cuales|cual|cuando|donde|a|en|de|del|el|los|la|las|se|va|van|es|son|estan|estaran|sera|seran|hay|habra|puedo|podemos|ir|buscar|recoger|recibir|entregar|entregando|repartir|repartiendo|reparten|realizan|realizaran|hacen|haran|alimentos|comida|gratis|entregas?|distribucion(?:es)?|repartos?|sedes?|sitios?|lugares?|ubicaciones?|fechas?|horarios?|programad[ao]s?|disponibles?|todas?|todos?|y|por|favor)\b/g;
   return rest.replace(scheduleWords, '').trim() ? null : { place, range, explicit:true };

@@ -58,6 +58,55 @@ test('retrieval uses only ready enabled sources, excludes nonpublic internal con
   assert.ok(queries.some(q => q.includes('is_active=1')));
   assert.ok(queries.every(q => !q.includes('FROM user') && !q.includes('health_event_answer')));
 });
+
+test('web import keeps sibling articles, accordion answers and labeled table rows', async () => {
+  const html = '<nav>Site menu</nav><article><header><h2>First pickup</h2></header>' +
+    '<p>Bring a bag.</p></article><article><details><summary>When is pickup?</summary>' +
+    '<div>Use the published schedule below.</div></details>' +
+    '<table><tr><th>Site</th><th>Time</th></tr><tr><td>Hemet</td><td>9 AM</td></tr>' +
+    '<tr><td>Perris</td><td>2 PM</td></tr></table><div hidden>draft details</div></article>' +
+    '<button aria-controls="faq" aria-expanded="false">What should I bring?</button>' +
+    '<div id="faq" hidden aria-hidden="true">A reusable bag.</div>';
+  const result = await ingestSource({url:'https://bienestarcommunity.org/test'}, {
+    fetcher:async url => ({buffer:Buffer.from(html),type:'text/html',url}),
+    embedder:async chunks => chunks.map(() => [1])
+  });
+  const text = result.chunks.map(c => c.text).join('\n');
+  assert.match(text, /First pickup\nBring a bag\./);
+  assert.match(text, /When is pickup\?\nUse the published schedule/);
+  assert.match(text, /Site: Hemet \| Time: 9 AM\nSite: Perris \| Time: 2 PM/);
+  assert.match(text, /What should I bring\?\nA reusable bag\./);
+  assert.doesNotMatch(text, /draft details|Site menu/);
+});
+
+test('approved UTF-8 text files retain literal content and reject empty, over-limit and binary inputs before embedding', async () => {
+  const source = (buffer,mimetype='text/plain') => ({file:{buffer,originalname:'Guía.TXT',mimetype}});
+  const captured = [];
+  const options = {embedder:async chunks => {captured.push(...chunks); return chunks.map(() => [1]);}};
+  const value = '¿Dónde?\r\nSala B <nivel 2> & recepción.';
+  for (const mime of ['text/plain','application/octet-stream','']) {
+    const result = await ingestSource(source(Buffer.from('\uFEFF'+value),mime), options);
+    assert.equal(result.kind, 'text');
+    assert.equal(result.url, null);
+    assert.equal(result.title, 'Guía.TXT');
+    assert.equal(result.chunks[0].text, value.replace('\r\n','\n'));
+  }
+  const before = captured.length;
+  for (const [buffer,code] of [
+    [Buffer.from('  \r\n '),'chatbot_source_no_text'], [Buffer.from([0xc3,0x28]),'chatbot_invalid_text'],
+    [Buffer.from('binary\0data'),'chatbot_invalid_text'], [Buffer.from('%PDF-1.5'),'chatbot_invalid_text'],
+    [Buffer.alloc(1000001,65),'chatbot_source_too_large']
+  ]) await assert.rejects(ingestSource(source(buffer),options),{code});
+  assert.equal(captured.length,before);
+});
+
+test('a short FAQ stays intact across a text file chunk boundary', async () => {
+  const first = 'Horario de atención. '.repeat(65).trim();
+  const faq = '¿Cómo empezó el programa?\n' + 'La comunidad organizó entregas locales. '.repeat(6).trim();
+  const result = await ingestSource({file:{originalname:'faq.txt',mimetype:'text/plain',buffer:Buffer.from(first+'\n\n'+faq)}},
+    {embedder:async chunks => chunks.map(() => [1])});
+  assert.deepEqual(result.chunks.map(c => c.text), [first,faq]);
+});
 function pagedKnowledgeFixture(total, relevantOrdinal, fragmentsPerSource = 40) {
   const reads = [];
   const db = { query: async (sql, params = []) => {

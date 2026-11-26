@@ -87,9 +87,41 @@ function asksAboutWeeklyProduce(question) {
   return /^(?:cuantas libras de (?:comida|alimentos|verduras|frutas) (?:reparten|distribuyen|reparte|distribuye) (?:por semana|semanalmente)(?: en bienestar(?: community)?)?|how many pounds of (?:food|produce) (?:does bienestar(?: community)?|do you) (?:give out|distribute) (?:weekly|each week|per week))$/.test(q);
 }
 
-// The bilingual story is published with the web app. Read its current copy from
-// the fixed first-party origin so a new public milestone does not require a backend release.
-const impactCache = new Map();
+// These are the public paragraphs rendered by the Angular "Who we are" page.
+// Ignore all other translation keys, including administrator and account screens.
+const organizationBlocks = [
+  {id:'site-help:about', fields:['who_we_are_our_story_p1','who_we_are_our_story_p2'], en:'Who we are · Our story', es:'Quiénes somos · Nuestra historia'},
+  {id:'organization:volunteers', fields:['who_we_are_our_story_p3','who_we_are_volunteers_description'], en:'Who we are · Volunteers', es:'Quiénes somos · Voluntariado'},
+  {id:'organization:goals', fields:['who_we_are_our_story_p4'], en:'Who we are · Goals', es:'Quiénes somos · Objetivos'},
+  {id:'navigation:impact', fields:['who_we_are_our_story_highlight'], en:'Who we are · Our impact', es:'Quiénes somos · Nuestro impacto'}
+];
+const organizationCache = new Map();
+function isPublishedOrganizationCitation(source) {
+  return source?.url === '/who-we-are' && organizationBlocks.some(block => block.id === source.id);
+}
+async function publishedOrganizationSources(locale, fetcher = fetch) {
+  const lang = locale === 'es' ? 'es' : 'en';
+  const cached = fetcher === fetch && organizationCache.get(lang);
+  if (cached && cached.expires > Date.now()) return cached.sources;
+  try {
+    const response = await fetcher('https://bienestarcommunity.org/assets/i18n/'+lang+'.json', {
+      redirect:'error', signal:AbortSignal.timeout(2500)
+    });
+    if (!response.ok) return [];
+    const copy = await response.json();
+    const sources = [];
+    for (const block of organizationBlocks) {
+      const paragraphs = block.fields.map(key => copy[key]).filter(text =>
+        typeof text === 'string' && text.trim() && text.length <= 900 && !/[<>]|https?:\/\//iu.test(text));
+      if (paragraphs.length) sources.push({id:block.id, title:block[lang], url:'/who-we-are', text:paragraphs.join('\n')});
+    }
+    if (fetcher === fetch && sources.length) organizationCache.set(lang,{sources,expires:Date.now()+900_000});
+    return sources;
+  } catch {
+    // The approved library can still answer while the website is unavailable.
+    return [];
+  }
+}
 async function impactReply(locale, {fetcher = fetch, weekly = false} = {}) {
   const lang = locale === 'es' ? 'es' : 'en';
   const es = lang === 'es';
@@ -99,24 +131,12 @@ async function impactReply(locale, {fetcher = fetch, weekly = false} = {}) {
       : 'The “Our story” page reports the cumulative amount of food distributed. That source does not establish how many pounds are distributed per week.';
     return {content,status:'complete',sources:[source],citationIds:[source.id]};
   }
-  let quote;
-  const hit = fetcher === fetch && impactCache.get(lang);
-  if (hit && hit.expires > Date.now()) quote = hit.text;
-  else {
-    try {
-      const r = await fetcher('https://bienestarcommunity.org/assets/i18n/'+lang+'.json',{redirect:'error',signal:AbortSignal.timeout(2500)});
-      if (r.ok) {
-        const text = (await r.json()).who_we_are_our_story_highlight;
-        if (typeof text === 'string' && text.length <= 500 && /\b(?:pounds|libras)\b/iu.test(text) && !/[<>]|https?:\/\//iu.test(text)) {
-          quote = text.trim();
-          if (fetcher === fetch) impactCache.set(lang,{text:quote,expires:Date.now()+900_000});
-        }
-      }
-    } catch { /* The verified source link remains available when its published text cannot be read. */ }
-  }
+  const blocks = await publishedOrganizationSources(lang, fetcher);
+  const quote = blocks.find(block => block.id === source.id && block.text.length <= 500 && /\b(?:pounds|libras)\b/iu.test(block.text))?.text;
   const content = quote ? (es ? 'La sección «Nuestra historia» de Bienestar dice: ' : 'Bienestar’s “Our story” page reports: ')+quote
     : (es ? 'Puedes consultar la cifra publicada por Bienestar en la sección «Nuestra historia».' : 'You can find Bienestar’s published figure in the “Our story” section.');
   return {content,status:'complete',sources:[source],citationIds:[source.id]};
 }
 
-module.exports = { healthFairRequest, healthFairContext, asksAboutProduceTotal, asksAboutWeeklyProduce, impactReply };
+module.exports = { healthFairRequest, healthFairContext, asksAboutProduceTotal, asksAboutWeeklyProduce, impactReply,
+  publishedOrganizationSources, isPublishedOrganizationCitation };

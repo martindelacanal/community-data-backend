@@ -6,6 +6,7 @@ const crypto = require('node:crypto');
 const multer = require('multer');
 const ipaddr = require('ipaddr.js');
 const { isSiteHelpCitation } = require('../services/chatbotSiteHelp');
+const { isPublishedOrganizationCitation } = require('../services/chatbotPublicListings');
 const { createProviderUsage } = require('../services/chatbotProviderUsage');
 const { MAX_SOURCES, MAX_TOTAL_CHUNKS, MAX_SOURCE_CHUNKS, MAX_CONCURRENT_IMPORTS, MAX_SYSTEM_PROMPT_CHARS,
   DEFAULT_PUBLIC_DAILY_MESSAGE_LIMIT, MAX_PUBLIC_DAILY_MESSAGE_LIMIT,
@@ -101,7 +102,7 @@ function createChatbotRouter({pool,env=process.env,service,knowledge,logger,limi
       const internal=/^(article|resource|calendar):(\d+)(?::\d+)?$/.exec(source.id);
       if(internal){groups[internal[1]].push(Number(internal[2]));continue;}
       if (/^health-event:\d+$/.test(source.id)) { groups.healthEvent.push(source); continue; }
-      if (source.id==='navigation:health-events' && source.url==='/home' || source.id==='navigation:impact' && source.url==='/who-we-are') continue;
+      if (source.id==='navigation:health-events' && source.url==='/home' || isPublishedOrganizationCitation(source)) continue;
       if(!['calendar:current','navigation:resources','navigation:articles'].includes(source.id) && !isSiteHelpCitation(source))return false;
     }
     if (groups.healthEvent.length) {
@@ -318,7 +319,11 @@ function createChatbotRouter({pool,env=process.env,service,knowledge,logger,limi
   }));
 
   const upload=multer({storage:multer.memoryStorage(),limits:{fileSize:10*1024*1024,files:1,fields:3,fieldSize:4096,parts:4},
-    fileFilter:(req,file,callback)=>callback(file.mimetype==='application/pdf'?null:new ChatbotError('chatbot_invalid_pdf',400),true)}).single('file');
+    fileFilter:(req,file,callback)=>{
+      if(getKnowledge().uploadedFileKind(file))return callback(null,true);
+      const code=/\.txt$/i.test(file.originalname)?'chatbot_invalid_text':'chatbot_invalid_pdf';
+      callback(new ChatbotError(code,400));
+    }}).single('file');
   const reserveImport=(req,res,next)=>{
     // Share capacity across uploads/reindexing and retain it until persistence finishes.
     if(uploadReservations>=MAX_CONCURRENT_IMPORTS)return next(new ChatbotError('chatbot_ingestion_busy',429));
@@ -390,7 +395,9 @@ function createChatbotRouter({pool,env=process.env,service,knowledge,logger,limi
   }));
   router.post('/admin/sources/:id/reindex',reserveImport,wrapUpload(async(req,res)=>{
     const id=identifier(req.params.id);const [[old]]=await db.query("SELECT * FROM chatbot_source WHERE id=? AND status<>'deleted'",[id]);
-    if(!old)fail('chatbot_not_found',404);if(old.kind!=='url')fail('chatbot_pdf_reupload_required',400);
+    if(!old)fail('chatbot_not_found',404);
+    if(old.kind==='text')fail('chatbot_text_reupload_required',400);
+    if(old.kind!=='url')fail('chatbot_pdf_reupload_required',400);
     const data=await ingest({url:old.url,title:old.title});
     await transaction(async connection=>{
       const [result]=await connection.query("UPDATE chatbot_source SET sha256=?,chunk_count=?,metadata=?,status='ready' WHERE id=? AND status<>'deleted'",[data.sha256||null,data.chunks.length,JSON.stringify(data.metadata||{}),id]);
