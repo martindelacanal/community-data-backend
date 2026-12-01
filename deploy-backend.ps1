@@ -390,6 +390,9 @@ log "Sintaxis JavaScript valida con $(node --version)."
 log "Verificando la migracion de turnos medicos de Health Events."
 node scripts/migrateHealthEventMedicalService.js
 
+log "Verificando la migracion del puesto de salida de Health Events."
+node scripts/migrateHealthEventExitStand.js
+
 pm2 restart "$app_name" --update-env --interpreter "$(command -v node)"
 
 ping_ready=0

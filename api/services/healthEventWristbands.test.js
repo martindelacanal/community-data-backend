@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { recordStaffAttendance, lockActiveWristband, withTransaction } = require('./healthEventWristbands');
+const { recordStaffAttendance, lockActiveWristband, withTransaction, returnWristband, releaseOnEventCheckout } = require('./healthEventWristbands');
 
 test('staff duplicate replays its attendance and never writes a beneficiary visit', async () => {
   const sqls = [];
@@ -28,6 +28,51 @@ test('staff open checkin closes in a separate table with timezone and pairing', 
 test('scan rejects a binding that was returned or replaced after resolution', async () => {
   const connection = { query: async () => [[]] };
   await assert.rejects(() => lockActiveWristband(connection, 1, 2, 3), { code: 'WRISTBAND_NOT_ASSIGNED', status: 404 });
+});
+
+function returnScenario(owner, presence) {
+  const calls = [];
+  const replies = [[[{ registration_id: 9 }]], [[]], [[{ id: 4, released_at: null }]], [[owner]], [[presence]], [{ affectedRows: 1 }]];
+  const connection = { beginTransaction: async () => {}, commit: async () => {}, rollback: async () => {}, release: () => {},
+    query: async sql => { calls.push(sql); return /^\s*UPDATE/.test(sql) ? [{ affectedRows: 1 }] : replies[calls.length - 1]; } };
+  return { calls, pool: { getConnection: async () => connection } };
+}
+const heldParticipant = { user_id: 7, registration_role: 'beneficiary', held_seconds: 1200, has_exit_desk: 1 };
+
+test('an exit desk keeps the wristband of a participant seen today until the exit is recorded', async () => {
+  const { calls, pool } = returnScenario(heldParticipant, { scans: 2, exits: 0 });
+  await assert.rejects(() => returnWristband(pool, { eventId: 3, credentialId: 4, operatorId: 5, exitGate: { timezone: 'America/Los_Angeles' } }),
+    { code: 'EVENT_CHECKOUT_REQUIRED', status: 409 });
+  assert.ok(calls.every(sql => !/^\s*UPDATE/.test(sql)), 'A refused return leaves the binding untouched.');
+});
+
+test('the exit rule spares finished visits, unused or just handed-out wristbands, staff and events without an exit desk', async () => {
+  const allowed = [
+    [heldParticipant, { scans: 3, exits: 1 }],
+    [heldParticipant, { scans: 0, exits: 0 }],
+    [{ ...heldParticipant, held_seconds: 45 }, { scans: 1, exits: 0 }],
+    [{ ...heldParticipant, registration_role: 'volunteer' }, { scans: 1, exits: 0 }],
+    [{ ...heldParticipant, has_exit_desk: 0 }, { scans: 1, exits: 0 }]
+  ];
+  for (const [owner, presence] of allowed) {
+    const { calls, pool } = returnScenario(owner, presence);
+    const result = await returnWristband(pool, { eventId: 3, credentialId: 4, operatorId: 5, exitGate: { timezone: 'America/Los_Angeles' } });
+    assert.deepEqual(result, { returned: true, already_returned: false });
+    assert.equal(calls.filter(sql => /^\s*UPDATE/.test(sql)).length, 1);
+  }
+  // Operators exempt from the rule (administrators, finished events) never trigger its lookups.
+  const { calls, pool } = returnScenario(heldParticipant, { scans: 2, exits: 0 });
+  await returnWristband(pool, { eventId: 3, credentialId: 4, operatorId: 5 });
+  assert.equal(calls.length, 4);
+});
+
+test('an event exit frees the active wristband of that registration only', async () => {
+  const calls = [];
+  const connection = { query: async (sql, params) => { calls.push({ sql, params }); return [{ affectedRows: calls.length === 1 ? 1 : 0 }]; } };
+  assert.equal(await releaseOnEventCheckout(connection, { eventId: 3, registrationId: 9, operatorId: 5 }), true);
+  assert.equal(await releaseOnEventCheckout(connection, { eventId: 3, registrationId: 9, operatorId: 5 }), false);
+  assert.deepEqual(calls[0].params, [5, 3, 9]);
+  assert.match(calls[0].sql, /release_reason = 'returned'[\s\S]*active_registration_id = \? AND released_at IS NULL/);
 });
 
 test('transaction rolls back a conflict and always releases its connection', async () => {

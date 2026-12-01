@@ -3,6 +3,7 @@
 const {
   normalizeWristbandUid, normalizeWristbandSource, assertAssignableRegistration, HealthWristbandError
 } = require('../utils/healthWristband');
+const { findTodayPresence } = require('../utils/eventCheckout');
 
 function credentialShape(row) {
   if (!row) return null;
@@ -84,7 +85,28 @@ async function assignWristband(pool, { eventId, registrationId, uid: rawUid, sou
   });
 }
 
-async function returnWristband(pool, { eventId, credentialId, operatorId }) {
+// A wristband handed to the wrong person is corrected at the entrance right away.
+const HANDOUT_CORRECTION_SECONDS = 10 * 60;
+
+/**
+ * Events with an exit desk hand the wristband back there, together with the health survey. A
+ * participant seen today who has not checked out keeps the wristband until that exit is recorded.
+ */
+async function assertExitRecorded(connection, { eventId, credentialId, registrationId, timezone }) {
+  const [[owner]] = await connection.query(
+    `SELECT r.user_id, r.registration_role, TIMESTAMPDIFF(SECOND, w.assigned_at, NOW(3)) AS held_seconds,
+            EXISTS(SELECT 1 FROM health_event_stand st
+                   WHERE st.health_event_id = r.health_event_id AND st.is_exit = 'Y' AND st.enabled = 'Y') AS has_exit_desk
+     FROM health_event_registration r INNER JOIN health_event_wristband w ON w.id = ?
+     WHERE r.id = ? LIMIT 1`, [credentialId, registrationId]);
+  if (!owner || owner.registration_role !== 'beneficiary' || Number(owner.has_exit_desk) !== 1
+      || Number(owner.held_seconds) < HANDOUT_CORRECTION_SECONDS) return;
+  const presence = await findTodayPresence(connection, eventId, owner.user_id, timezone);
+  if (presence.attended && !presence.checkedOut) throw new HealthWristbandError('EVENT_CHECKOUT_REQUIRED', 409);
+}
+
+/** `exitGate: { timezone }` applies the exit-desk rule; omit it for operators who may always recover hardware. */
+async function returnWristband(pool, { eventId, credentialId, operatorId, exitGate = null }) {
   return withTransaction(pool, async connection => {
     // Match scan/assignment lock order: registration first, then its binding.
     const [lookup] = await connection.query(
@@ -94,6 +116,9 @@ async function returnWristband(pool, { eventId, credentialId, operatorId }) {
     const [rows] = await connection.query(
       'SELECT * FROM health_event_wristband WHERE id = ? AND health_event_id = ? LIMIT 1 FOR UPDATE', [credentialId, eventId]);
     const alreadyReturned = rows[0].released_at != null;
+    if (!alreadyReturned && exitGate) {
+      await assertExitRecorded(connection, { eventId, credentialId, registrationId: lookup[0].registration_id, timezone: exitGate.timezone });
+    }
     if (!alreadyReturned) {
       await connection.query(
         `UPDATE health_event_wristband SET active_uid = NULL, active_registration_id = NULL,
@@ -101,6 +126,15 @@ async function returnWristband(pool, { eventId, credentialId, operatorId }) {
     }
     return { returned: true, already_returned: alreadyReturned };
   });
+}
+
+/** The event exit hands the wristband back: the caller frees it in the same transaction as the checkout. */
+async function releaseOnEventCheckout(connection, { eventId, registrationId, operatorId }) {
+  const [result] = await connection.query(
+    `UPDATE health_event_wristband SET active_uid = NULL, active_registration_id = NULL,
+     released_at = NOW(3), released_by_user_id = ?, release_reason = 'returned'
+     WHERE health_event_id = ? AND active_registration_id = ? AND released_at IS NULL`, [operatorId, eventId, registrationId]);
+  return result.affectedRows > 0;
 }
 
 /** Must run after the registration lock; a return racing a scan invalidates it. */
@@ -135,5 +169,5 @@ async function recordStaffAttendance(connection, { eventId, registration, creden
   return { scan_id: Number(insert.insertId), scan_type: scanType, duplicate: false, duplicate_reason: null };
 }
 
-module.exports = { credentialShape, resolveWristband, assignWristband, returnWristband, lockActiveWristband,
-  recordStaffAttendance, withTransaction };
+module.exports = { credentialShape, resolveWristband, assignWristband, returnWristband, releaseOnEventCheckout,
+  lockActiveWristband, recordStaffAttendance, withTransaction };

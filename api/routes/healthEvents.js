@@ -70,7 +70,7 @@ const MAPS_TO_VALUES = new Set(['attend_date', 'priority_service', ...PROFILE_MA
 
 const { validPersonName, validBirthDate, lockParticipantIdentity, findDuplicateParticipant } = require('../utils/participantIdentity');
 const { validPrivacyConsent, savePrivacyConsent } = require('../services/volunteerPrivacyConsent');
-const { checkoutValidation, readRegistrationAnswers, findEventEntry } = require('../utils/eventCheckout');
+const { checkoutValidation, readRegistrationAnswers, findEventEntry, recordInferredEntry } = require('../utils/eventCheckout');
 const router = express.Router();
 
 const bucketName = process.env.BUCKET_NAME;
@@ -1594,6 +1594,7 @@ router.get('/health-events/volunteer/context', verifyToken, requireVolunteer, as
             name_es: s.name_es,
             icon: s.icon,
             is_entry: s.is_entry,
+            is_exit: s.is_exit === 'Y' ? 'Y' : 'N',
             has_checkout: s.has_checkout,
             services: servicesByStand.get(s.id) || []
           }))
@@ -1703,7 +1704,11 @@ router.post('/health-events/scan', verifyToken, requireVolunteer, async (req, re
     if (!(await canAccessVolunteerEvent(req.currentUser, eventId))) {
       return res.status(403).json({ error: 'FORBIDDEN' });
     }
-    if (req.body.event_checkout === true && (stand.is_entry !== 'Y' || !(await canOperateHealthStand(req.currentUser, eventId, standId)))) {
+    // An exit desk records nothing but event exits, so every scan there is an event checkout —
+    // also from app versions that predate the dedicated desk and never send the flag.
+    const exitStand = stand.is_exit === 'Y';
+    const eventCheckout = exitStand || req.body.event_checkout === true;
+    if (eventCheckout && ((stand.is_entry !== 'Y' && !exitStand) || !(await canOperateHealthStand(req.currentUser, eventId, standId)))) {
       return res.status(403).json({ error: 'FORBIDDEN' });
     }
 
@@ -1817,7 +1822,7 @@ router.post('/health-events/scan', verifyToken, requireVolunteer, async (req, re
     // entry line must keep moving.
     const preExistingRegistration = !!registration;
     if (!registration) {
-      if (stand.is_entry === 'Y' && !wristbandIdentity && req.body.event_checkout !== true) {
+      if (stand.is_entry === 'Y' && !wristbandIdentity && !eventCheckout) {
         const [regInsert] = await connection.query(
           'INSERT INTO health_event_registration(health_event_id, user_id, registration_role, source, submitted_at) \
            VALUES (?,?,?,?,NOW())', [eventId, scannedUserId, 'beneficiary', 'walkin']);
@@ -1831,13 +1836,16 @@ router.post('/health-events/scan', verifyToken, requireVolunteer, async (req, re
       }
     }
 
-    if (req.body.event_checkout === true) {
+    if (eventCheckout) {
       if (participantRole !== 'beneficiary') {
         await connection.rollback();
         return res.status(400).json({ error: 'BENEFICIARY_ONLY' });
       }
       if (wristbandIdentity) await healthEventWristbands.lockActiveWristband(connection, eventId, wristbandIdentity.id, registration.id);
-      const entry = await findEventEntry(connection, eventId, scannedUserId, stand.event_timezone);
+      // The exit desk is away from the entrance: a missed arrival scan must not strand the
+      // participant there. Their entry is recorded together with the exit, on confirmation.
+      const entry = await findEventEntry(connection, eventId, scannedUserId, stand.event_timezone)
+        || (exitStand ? { id: null, checkout_id: null } : null);
       if (!entry) {
         await connection.rollback();
         return res.status(409).json({ error: 'EVENT_ENTRY_REQUIRED' });
@@ -1852,7 +1860,7 @@ router.post('/health-events/scan', verifyToken, requireVolunteer, async (req, re
       await connection.commit();
       return res.status(200).json({
         scan_id: entry.checkout_id || entry.id, scan_type: 'checkout', event_checkout: true,
-        pending_event_checkout: !entry.checkout_id, duplicate: !!entry.checkout_id, person,
+        pending_event_checkout: !entry.checkout_id, duplicate: !!entry.checkout_id, entry_missing: !entry.id, person,
         registration: { id: registration.id, status: registration.status, source: registration.source, dates: [], appointments: [] },
         checkout_form: entry.checkout_id ? null : { id: 0, audience: 'beneficiary', title_en: 'Event checkout & health survey', title_es: 'Salida del evento y encuesta de salud', questions },
         checkout_answers: entry.checkout_id ? [] : stored
@@ -2061,7 +2069,7 @@ router.post('/health-events/event-checkout', verifyToken, requireVolunteer, asyn
     const event = await getEventById(eventId);
     if (!event || event.enabled !== 'Y') return res.status(404).json({ error: 'NOT_FOUND' });
     if (hasEventEnded(event)) return res.status(410).json({ error: 'EVENT_ENDED' });
-    const [[stand]] = await mysqlConnection.promise().query('SELECT id FROM health_event_stand WHERE id=? AND health_event_id=? AND is_entry="Y" AND enabled="Y"', [standId, eventId]);
+    const [[stand]] = await mysqlConnection.promise().query('SELECT id, is_exit FROM health_event_stand WHERE id=? AND health_event_id=? AND (is_entry="Y" OR is_exit="Y") AND enabled="Y"', [standId, eventId]);
     if (!stand) return res.status(400).json({ error: 'ENTRY_STAND_REQUIRED' });
     connection = await mysqlConnection.promise().getConnection();
     const [[identity]] = await connection.query('SELECT user_id FROM health_event_registration WHERE id=? AND health_event_id=?', [registrationId, eventId]);
@@ -2070,9 +2078,10 @@ router.post('/health-events/event-checkout', verifyToken, requireVolunteer, asyn
     await connection.query('SELECT id FROM user WHERE id=? FOR UPDATE', [identity.user_id]);
     const [[reg]] = await connection.query('SELECT * FROM health_event_registration WHERE id=? AND health_event_id=? AND registration_role="beneficiary" AND status="registered" FOR UPDATE', [registrationId, eventId]);
     if (!reg) { await connection.rollback(); return res.status(404).json({ error: 'NOT_REGISTERED' }); }
-    const entry = await findEventEntry(connection, eventId, reg.user_id, event.timezone);
-    if (!entry) { await connection.rollback(); return res.status(409).json({ error: 'EVENT_ENTRY_REQUIRED' }); }
-    if (entry.checkout_id) { await connection.commit(); return res.json({ scan_id: entry.checkout_id, duplicate: true }); }
+    let entry = await findEventEntry(connection, eventId, reg.user_id, event.timezone);
+    // Only an exit desk may close a visit whose arrival scan was missed (recorded below, once the survey is valid).
+    if (!entry && stand.is_exit !== 'Y') { await connection.rollback(); return res.status(409).json({ error: 'EVENT_ENTRY_REQUIRED' }); }
+    if (entry?.checkout_id) { await connection.commit(); return res.json({ scan_id: entry.checkout_id, duplicate: true }); }
     const questions = (await fetchForms(eventId, 'beneficiary')).flatMap(f => f.questions);
     const byId = new Map(questions.map(q => [q.id, q]));
     const submitted = Array.isArray(req.body.answers) ? req.body.answers : [];
@@ -2086,11 +2095,18 @@ router.post('/health-events/event-checkout', verifyToken, requireVolunteer, asyn
       await connection.rollback();
       return res.status(400).json({ error: 'MISSING_REQUIRED_ANSWERS', question_ids: [...new Set([...validation.missing, ...validation.invalid])] });
     }
+    const entryRecorded = !entry;
+    if (!entry) {
+      entry = await recordInferredEntry(connection, { eventId, registrationId: reg.id, userId: reg.user_id, operatorId: req.currentUser.id, timezone: event.timezone });
+      if (!entry) { await connection.rollback(); return res.status(409).json({ error: 'EVENT_ENTRY_REQUIRED' }); }
+    }
     await upsertAnswers(connection, reg.id, validation.answers, byId, 'event-checkout');
     await applyProfileAnswers(connection, reg.user_id, byId, validation.answers);
     const [scan] = await connection.query(`INSERT INTO health_event_scan(health_event_id, stand_id, registration_id, scanned_user_id, volunteer_user_id, scan_type, paired_scan_id) VALUES (?,?,?,?,?,'checkout',?)`, [eventId, standId, reg.id, reg.user_id, req.currentUser.id, entry.id]);
+    // Leaving the event hands the wristband back: it is free for the next participant from this moment.
+    const wristbandReleased = await healthEventWristbands.releaseOnEventCheckout(connection, { eventId, registrationId: reg.id, operatorId: req.currentUser.id });
     await connection.commit();
-    res.json({ scan_id: scan.insertId, duplicate: false });
+    res.json({ scan_id: scan.insertId, duplicate: false, wristband_released: wristbandReleased, entry_recorded: entryRecorded });
   } catch (error) {
     if (connection) await connection.rollback();
     logger.error('Event checkout: ' + error.message);
@@ -2394,9 +2410,12 @@ router.post('/health-events/:id(\\d+)/wristbands/:credentialId(\\d+)/return', ve
   try {
     const event = await authorizeWristbandDesk(req, res);
     if (!event) return;
-    // Physical recovery stays available after the event has finished.
+    // Physical recovery stays available after the event has finished. While it runs, volunteers
+    // of an event with an exit desk take a wristband back only once its participant has checked out.
+    const exitGate = ADMIN_ROLES.includes(req.currentUser.role) || hasEventEnded(event)
+      ? null : { timezone: event.timezone || 'America/Los_Angeles' };
     const result = await healthEventWristbands.returnWristband(mysqlConnection.promise(), {
-      eventId: Number(event.id), credentialId: Number(req.params.credentialId), operatorId: Number(req.currentUser.id)
+      eventId: Number(event.id), credentialId: Number(req.params.credentialId), operatorId: Number(req.currentUser.id), exitGate
     });
     res.json(result);
   } catch (error) { wristbandFailure(res, error, 'return'); }
@@ -2843,25 +2862,30 @@ router.put('/health-events/:id(\\d+)/stands', verifyToken, requireAdmin, async (
     await connection.beginTransaction();
 
     const [existingStands] = await connection.query(
-      'SELECT id FROM health_event_stand WHERE health_event_id = ?', [id]);
+      'SELECT id, is_exit FROM health_event_stand WHERE health_event_id = ?', [id]);
     const keptStandIds = new Set();
 
     for (const stand of stands) {
       let standId = Number.parseInt(stand.id, 10);
+      // An editor loaded before exit desks existed does not send the flag: keep the stored one.
+      const stored = existingStands.find(s => s.id === standId);
+      const exitRequested = stand.is_exit === undefined && stored ? stored.is_exit === 'Y' : stand.is_exit === 'Y';
+      // An exit desk only closes the event visit: it is neither an entrance nor a service with its own checkout.
+      const isExit = exitRequested && stand.is_entry !== 'Y';
       const values = [
         String(stand.name_en || '').slice(0, 150), String(stand.name_es || '').slice(0, 150),
         stand.icon ? String(stand.icon).slice(0, 40) : null,
-        stand.is_entry === 'Y' ? 'Y' : 'N', stand.has_checkout === 'Y' ? 'Y' : 'N',
+        stand.is_entry === 'Y' ? 'Y' : 'N', isExit ? 'Y' : 'N', stand.has_checkout === 'Y' && !isExit ? 'Y' : 'N',
         Number.parseInt(stand.sort_order, 10) || 1, stand.enabled === 'N' ? 'N' : 'Y'
       ];
       if (Number.isInteger(standId) && standId > 0 && existingStands.some(s => s.id === standId)) {
         await connection.query(
-          'UPDATE health_event_stand SET name_en=?, name_es=?, icon=?, is_entry=?, has_checkout=?, sort_order=?, enabled=? WHERE id=? AND health_event_id=?',
+          'UPDATE health_event_stand SET name_en=?, name_es=?, icon=?, is_entry=?, is_exit=?, has_checkout=?, sort_order=?, enabled=? WHERE id=? AND health_event_id=?',
           [...values, standId, id]);
       } else {
         const [inserted] = await connection.query(
-          'INSERT INTO health_event_stand(health_event_id, name_en, name_es, icon, is_entry, has_checkout, sort_order, enabled) \
-           VALUES (?,?,?,?,?,?,?,?)', [id, ...values]);
+          'INSERT INTO health_event_stand(health_event_id, name_en, name_es, icon, is_entry, is_exit, has_checkout, sort_order, enabled) \
+           VALUES (?,?,?,?,?,?,?,?,?)', [id, ...values]);
         standId = inserted.insertId;
       }
       keptStandIds.add(standId);

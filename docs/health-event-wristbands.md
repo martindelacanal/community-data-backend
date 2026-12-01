@@ -36,6 +36,31 @@ service analytics. Volunteer attendance is scanned at entry stands, alternates
 checkin/checkout, pairs a checkout to its checkin, and has both durable and
 sliding duplicate guards. Dates follow the event timezone.
 
+## Exit desk
+
+A stand with `is_exit = 'Y'` is the event's exit desk. Every beneficiary scan
+there is an event checkout, whether or not the client sends `event_checkout`
+(app versions that predate the desk do not): the response carries the health
+survey with the stored answers, and `POST /event-checkout` records the exit only
+when every reachable required answer is valid. That same transaction releases
+the participant's active wristband (`returned`), so the desk collects the
+hardware without a separate return step; the response reports
+`wristband_released`.
+
+The desk is away from the entrance. If the participant has no arrival scan
+today, the preview reports `entry_missing` and the confirmation records the
+arrival at the entry stand, dated at the first moment the event saw them that
+day (earliest scan at any stand or wristband hand-out, never later than now),
+and reports `entry_recorded`. The entry stand's own "event exit" mode keeps
+requiring a recorded arrival (`EVENT_ENTRY_REQUIRED`).
+
+While an event with an enabled exit desk is running, a volunteer cannot return
+by hand the wristband of a beneficiary who was scanned today and has not
+checked out (`EVENT_CHECKOUT_REQUIRED`). Exempt: wristbands handed out less
+than ten minutes ago (hand-out corrections), participants with no scan today,
+volunteer wristbands, replacements, administrators, and finished events.
+Events without an exit desk keep the unrestricted return.
+
 ## Permissions
 
 List/assign/resolve/return and staff history require admin/opsmanager, or an
@@ -69,7 +94,7 @@ assignment and attendance do not continue after its end.
 Conflict/error codes: `INVALID_WRISTBAND_UID`, `INVALID_DATA`,
 `WRISTBAND_IN_USE`, `PARTICIPANT_HAS_WRISTBAND`, `WRISTBAND_NOT_ASSIGNED`,
 `WRISTBAND_NOT_FOUND`, `PARTICIPANT_NOT_ACTIVE`, `NOT_REGISTERED`,
-`VOLUNTEER_ENTRY_ONLY`, `FORBIDDEN`, `EVENT_ENDED`.
+`VOLUNTEER_ENTRY_ONLY`, `EVENT_CHECKOUT_REQUIRED`, `FORBIDDEN`, `EVENT_ENDED`.
 
 ## Migration and verification
 

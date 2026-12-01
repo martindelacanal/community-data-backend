@@ -45,7 +45,7 @@ async function copyHealthEventConfiguration({ connection, source, target }) {
     return copy;
   };
   for (const row of data.stands) {
-    const id = await insert(connection, 'health_event_stand', ['health_event_id','name_en','name_es','icon','is_entry','has_checkout','sort_order','enabled'], { ...row, health_event_id: target.id });
+    const id = await insert(connection, 'health_event_stand', ['health_event_id','name_en','name_es','icon','is_entry','is_exit','has_checkout','sort_order','enabled'], { ...row, is_exit: row.is_exit === 'Y' ? 'Y' : 'N', health_event_id: target.id });
     standIds.set(row.id, id);
   }
   for (const row of data.services) {
