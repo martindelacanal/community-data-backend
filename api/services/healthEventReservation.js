@@ -55,15 +55,45 @@ class ReservationError extends Error {
   }
 }
 
-async function manageReservation(pool, claims, cancel, eventEnded, registrationOpen) {
+async function lockActiveClinicManager(db, managerId) {
+  const [[manager]] = await db.query(
+    `SELECT u.id FROM user u JOIN role r ON r.id = u.role_id WHERE u.id = ?
+       AND u.enabled = 'Y' AND u.deleted = 'N' AND r.name IN ('admin','opsmanager') LOCK IN SHARE MODE`, [managerId]);
+  return Boolean(manager);
+}
+
+function manageReservation(pool, claims, cancel, eventEnded, registrationOpen) {
+  return accessReservation(pool, claims, { cancel, eventEnded, registrationOpen });
+}
+
+async function cancelRegistrationAsManager(pool, registrationId, managerId, body) {
+  const { reservation_version: version, expected_appointment_ids: expectedIds } = body || {};
+  const validId = value => Number.isSafeInteger(value) && value > 0;
+  if (!validId(managerId)) throw new ReservationError('FORBIDDEN', 403);
+  if (!validId(registrationId) || !validId(version) || !Array.isArray(expectedIds) ||
+      !expectedIds.every(validId) || new Set(expectedIds).size !== expectedIds.length) {
+    throw new ReservationError('INVALID_DATA', 400);
+  }
+  return accessReservation(pool, { id: registrationId, version }, {
+    cancel: true, managerId, expectedIds: new Set(expectedIds)
+  });
+}
+
+async function accessReservation(pool, claims, { cancel, eventEnded, registrationOpen, managerId, expectedIds }) {
   const db = await pool.getConnection();
   try {
     await db.beginTransaction();
+    if (managerId && !await lockActiveClinicManager(db, managerId)) throw new ReservationError('FORBIDDEN', 403);
+    const notFound = managerId ? 'NOT_FOUND' : 'INVALID_RESERVATION';
     const [[registration]] = await db.query(
-      `SELECT id, health_event_id, user_id, status FROM health_event_registration
-        WHERE id = ? AND reservation_version = ? AND registration_role = 'beneficiary'
-          AND status IN ('registered','cancelled')` + (cancel ? ' FOR UPDATE' : ''), [claims.id, claims.version]);
-    if (!registration) throw new ReservationError('INVALID_RESERVATION', 404);
+      `SELECT id, health_event_id, user_id, status, reservation_version FROM health_event_registration
+        WHERE id = ? AND registration_role = 'beneficiary'
+          AND status IN ('registered','cancelled')` + (cancel ? ' FOR UPDATE' : ''), [claims.id]);
+    if (!registration) throw new ReservationError(notFound, 404);
+    if (registration.reservation_version !== claims.version) {
+      if (managerId) throw new ReservationError('REGISTRATION_CHANGED', 409);
+      throw new ReservationError('INVALID_RESERVATION', 404);
+    }
     const [[event]] = await db.query(
       `SELECT e.name_en, e.name_es, e.slug, e.enabled, e.registration_opens_at, e.registration_closes_at,
               DATE_FORMAT(e.start_date, '%Y-%m-%d') AS start_date,
@@ -71,17 +101,28 @@ async function manageReservation(pool, claims, cancel, eventEnded, registrationO
          FROM health_event e JOIN location l ON l.id = e.location_id
          JOIN user u ON u.id = ? AND u.deleted = 'N'
         WHERE e.id = ?`, [registration.user_id, registration.health_event_id]);
-    if (!event) throw new ReservationError('INVALID_RESERVATION', 404);
+    if (!event) throw new ReservationError(notFound, 404);
     const [[checkin]] = await db.query(
       "SELECT id FROM health_event_scan WHERE registration_id = ? AND scan_type = 'checkin' LIMIT 1",
       [registration.id]);
     let canCancel = registration.status === 'registered' && includesReservationLinks(event, eventEnded) && !checkin;
     if (cancel && registration.status !== 'cancelled') {
       if (!canCancel) throw new ReservationError('CANCELLATION_CLOSED', 409);
+      if (expectedIds) {
+        const [booked] = await db.query(
+          "SELECT id FROM health_event_appointment WHERE registration_id = ? AND status = 'booked' FOR UPDATE", [registration.id]);
+        if (booked.length !== expectedIds.size || booked.some(row => !expectedIds.has(row.id))) {
+          throw new ReservationError('REGISTRATION_CHANGED', 409);
+        }
+      }
       await db.query("UPDATE health_event_appointment SET status = 'cancelled' WHERE registration_id = ? AND status = 'booked'", [registration.id]);
       await db.query("UPDATE health_event_registration SET status = 'cancelled' WHERE id = ?", [registration.id]);
       registration.status = 'cancelled';
       canCancel = false;
+    }
+    if (managerId) {
+      await db.commit();
+      return { status: registration.status };
     }
     const schedule = registration.status === 'cancelled' ? { dates: [], appointments: [] } : await readReservationSchedule(db, registration.id, true);
     const canChange = canCancel && schedule.appointments.length > 0;
@@ -108,4 +149,4 @@ async function manageReservation(pool, claims, cancel, eventEnded, registrationO
   }
 }
 
-module.exports = { buildReservationUrl, includesReservationLinks, readReservationToken, readReservationSchedule, manageReservation, ReservationError };
+module.exports = { buildReservationUrl, includesReservationLinks, readReservationToken, readReservationSchedule, manageReservation, cancelRegistrationAsManager, lockActiveClinicManager, ReservationError };

@@ -1,6 +1,7 @@
 'use strict';
 
 const { hasEventEnded, nowInTimezone } = require('./healthEventPublicHome');
+const { lockActiveClinicManager } = require('./healthEventReservation');
 const { medicalServiceRequiredSql, medicalServiceForBooking } = require('../utils/healthMedicalService');
 
 class AppointmentChangeError extends Error {
@@ -93,12 +94,7 @@ async function changeAppointment(pool, registrationId, appointmentId, change, ac
   const db = await pool.getConnection();
   try {
     await db.beginTransaction();
-    if (!privateLink) {
-      const [[manager]] = await db.query(
-        `SELECT u.id FROM user u JOIN role r ON r.id = u.role_id WHERE u.id = ?
-         AND u.enabled = 'Y' AND u.deleted = 'N' AND r.name IN ('admin','opsmanager') LOCK IN SHARE MODE`, [actor.managerId]);
-      if (!manager) throw new AppointmentChangeError('FORBIDDEN', 403);
-    }
+    if (!privateLink && !await lockActiveClinicManager(db, actor.managerId)) throw new AppointmentChangeError('FORBIDDEN', 403);
     const [[reg]] = await db.query(
       "SELECT id, user_id, health_event_id, status, reservation_version FROM health_event_registration WHERE id = ? AND registration_role = 'beneficiary' FOR UPDATE",
       [registrationId]);

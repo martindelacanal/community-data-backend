@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { manageReservation, readReservationToken, buildReservationUrl } = require('./healthEventReservation');
+const { manageReservation, cancelRegistrationAsManager, readReservationToken, buildReservationUrl } = require('./healthEventReservation');
 const { saveParticipantRegistration } = require('./healthEventParticipantRegistration');
 const { processDueConfirmations } = require('./healthEventConfirmation');
 const { buildHealthBeneficiaryConfirmationContent } = require('../email/email');
@@ -24,7 +24,7 @@ test('reservation links are scoped to one registration version and do not put th
   assert.ok(buildHealthBeneficiaryConfirmationContent({ language: 'en', eventNameEn: 'Clinic', manageUrl: url.toString() }).html.includes(url.toString()));
 });
 
-function reservationDatabase({ checkedIn = false, failCancel = false } = {}) {
+function reservationDatabase({ checkedIn = false, failCancel = false, managerRole = 'admin', managerActive = true } = {}) {
   const registration = { id: 7, user_id: 13, health_event_id: 5, status: 'registered', reservation_version: 1 };
   const slot = { id: 1, slot_id: 10, status: 'booked', service_key: 'dental', slot_date: '2099-12-05', start_time: '10:00', end_time: '10:30' };
   let snapshot;
@@ -35,10 +35,17 @@ function reservationDatabase({ checkedIn = false, failCancel = false } = {}) {
     async rollback() { [registration.status, slot.status] = snapshot; },
     release() {},
     async query(sql, args) {
-      if (sql.startsWith('SELECT id, health_event_id')) {
-        if (sql.includes('FOR UPDATE')) locks++;
-        return [[...(args[0] === registration.id && args[1] === registration.reservation_version ? [{ ...registration }] : [])]];
+      if (sql.includes('FROM user u JOIN role r')) {
+        assert.match(sql, /r.name IN \('admin','opsmanager'\) LOCK IN SHARE MODE/);
+        assert.match(sql, /u.enabled = 'Y' AND u.deleted = 'N'/);
+        return [managerActive && ['admin','opsmanager'].includes(managerRole) && args[0] === 42 ? [{ id: 42 }] : []];
       }
+      if (sql.startsWith('SELECT id, health_event_id')) {
+        assert.match(sql, /registration_role = 'beneficiary'/);
+        if (sql.includes('FOR UPDATE')) locks++;
+        return [args[0] === registration.id ? [{ ...registration }] : []];
+      }
+      if (sql.startsWith('SELECT id FROM health_event_appointment')) return [slot.status === 'booked' ? [{ id: slot.id }] : []];
       if (sql.includes('FROM health_event e JOIN location')) return [[{ name_es: 'Clínica', name_en: 'Clinic', slug: 'clinic', enabled: 'Y', firstname: 'Ana', start_date: '2099-12-05', end_date: '2099-12-06' }]];
       if (sql.includes('FROM health_event_scan')) return [checkedIn ? [{ id: 1 }] : []];
       if (sql.includes('FROM health_event_registration_date')) return [[{ event_date: '2099-12-05', priority_service: 'dental' }]];
@@ -83,6 +90,45 @@ test('viewing preserves the booking and cancellation atomically frees the slot, 
   assert.equal(f.registration.status, 'cancelled');
   assert.equal(f.locks, 2);
   await assert.rejects(manageReservation(f.pool, { ...claims, version: 2 }, true, () => false), { code: 'INVALID_RESERVATION' });
+});
+
+test('admins and operations managers release the confirmed slots without requiring a contact email; retries are safe', async () => {
+  for (const managerRole of ['admin', 'opsmanager']) {
+    const f = reservationDatabase({ managerRole });
+    const body = { reservation_version: 1, expected_appointment_ids: [1] };
+    assert.deepEqual(await cancelRegistrationAsManager(f.pool, 7, 42, body), { status: 'cancelled' });
+    assert.equal(f.slot.status, 'cancelled');
+    assert.deepEqual(await cancelRegistrationAsManager(f.pool, 7, 42, body), { status: 'cancelled' });
+    assert.equal(f.locks, 2);
+    f.registration.reservation_version = 2;
+    f.registration.status = 'registered';
+    await assert.rejects(cancelRegistrationAsManager(f.pool, 7, 42, body), { code: 'REGISTRATION_CHANGED' });
+    assert.equal(f.registration.status, 'registered');
+    assert.deepEqual(await cancelRegistrationAsManager(f.pool, 7, 42,
+      { reservation_version: 2, expected_appointment_ids: [] }), { status: 'cancelled' });
+  }
+});
+
+test('management cancellation requires an active manager and the appointments shown at confirmation', async () => {
+  const body = { reservation_version: 1, expected_appointment_ids: [1] };
+  for (const [options, error] of [
+    [{ managerRole: 'beneficiary' }, 'FORBIDDEN'], [{ managerActive: false }, 'FORBIDDEN'], [{ checkedIn: true }, 'CANCELLATION_CLOSED']
+  ]) {
+    const f = reservationDatabase(options);
+    await assert.rejects(cancelRegistrationAsManager(f.pool, 7, 42, body), { code: error });
+    assert.equal(f.slot.status, 'booked');
+  }
+  const f = reservationDatabase();
+  for (const ids of [[], [9], [1,9]]) {
+    await assert.rejects(cancelRegistrationAsManager(f.pool, 7, 42, { ...body, expected_appointment_ids: ids }), { code: 'REGISTRATION_CHANGED' });
+  }
+  for (const invalid of [null, { reservation_version: 1 }, { ...body, reservation_version: '1' },
+    { ...body, expected_appointment_ids: [1,1] }, { ...body, expected_appointment_ids: ['1'] }]) {
+    await assert.rejects(cancelRegistrationAsManager(f.pool, 7, 42, invalid), { code: 'INVALID_DATA' });
+  }
+  await assert.rejects(cancelRegistrationAsManager(f.pool, 8, 42, body), { code: 'NOT_FOUND' });
+  assert.equal(f.registration.status, 'registered');
+  assert.equal(f.slot.status, 'booked');
 });
 
 test('expired and checked-in reservations cannot be cancelled, and failed writes roll back', async () => {

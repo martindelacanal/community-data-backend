@@ -50,7 +50,7 @@ const {
 } = require('../utils/postEventSurvey');
 const healthEventAnalytics = require('../services/healthEventAnalytics');
 const healthEventWristbands = require('../services/healthEventWristbands');
-const { buildReservationUrl, manageReservation, readReservationToken, ReservationError } = require('../services/healthEventReservation');
+const { buildReservationUrl, manageReservation, cancelRegistrationAsManager, readReservationToken, ReservationError } = require('../services/healthEventReservation');
 const { saveParticipantRegistration } = require('../services/healthEventParticipantRegistration');
 const { medicalServiceRequiredSql } = require('../utils/healthMedicalService');
 const { bookAppointments, readMedicalServiceCounts, fetchSlotsWithBooked, fetchReplacementSlots } = require('../services/healthEventAppointments');
@@ -3150,9 +3150,9 @@ router.get('/health-events/:id(\\d+)/registrations', verifyToken, requireAdmin, 
     const params = [id, role];
     let searchFilter = '';
     if (search) {
-      searchFilter = ' AND (u.firstname LIKE ? OR u.lastname LIKE ? OR u.email LIKE ? OR r.contact_email LIKE ? OR u.phone LIKE ?)';
+      searchFilter = " AND (CONCAT_WS(' ', u.firstname, u.lastname) LIKE ? OR u.email LIKE ? OR r.contact_email LIKE ? OR u.phone LIKE ?)";
       const like = `%${search}%`;
-      params.push(like, like, like, like, like);
+      params.push(like, like, like, like);
     }
 
     const [countRows] = await mysqlConnection.promise().query(
@@ -3337,6 +3337,18 @@ router.get('/health-events/:id(\\d+)/registrations/csv', verifyToken, requireAdm
   }
 });
 
+router.post('/health-events/registrations/:registrationId(\\d+)/cancel', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const result = await cancelRegistrationAsManager(mysqlConnection.promise(), Number(req.params.registrationId),
+      Number(req.currentUser.id), req.body);
+    return res.json(result);
+  } catch (error) {
+    if (error instanceof ReservationError) return res.status(error.status).json({ error: error.code });
+    logger.error('Cancel clinic registration: ' + (error.code || error.name));
+    return res.status(500).json({ error: 'INTERNAL' });
+  }
+});
+
 router.post('/health-events/registrations/:registrationId(\\d+)/appointments/:appointmentId(\\d+)/change', verifyToken, requireAdmin, async (req, res) => {
   try {
     const result = await changeAppointment(mysqlConnection.promise(), Number(req.params.registrationId),
@@ -3422,6 +3434,7 @@ router.get('/health-events/registrations/:registrationId(\\d+)', verifyToken, re
         health_event_id: registration.health_event_id,
         registration_role: registration.registration_role,
         status: registration.status,
+        reservation_version: registration.reservation_version,
         source: registration.source,
         contact_email: registration.contact_email,
         submitted_at: registration.submitted_at
@@ -3437,6 +3450,7 @@ router.get('/health-events/registrations/:registrationId(\\d+)', verifyToken, re
         zipcode: registration.zipcode
       },
       dates: dates.map(d => ({ event_date: toSqlDateString(d.event_date), priority_service: d.priority_service })),
+      can_cancel_registration: canManage,
       can_manage_appointments: canManage,
       available_slots: availableSlots,
       appointments: appointments.map(a => ({

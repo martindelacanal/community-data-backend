@@ -16,6 +16,7 @@ const secret = 'synthetic-health-event-access-test-secret';
 const eventPath = '/health-events/:id(\\\\d+)';
 const adminRoutes = [
   ['get', '/health-events'], ['post', '/health-events'],
+  ['post', '/health-events/registrations/:registrationId(\\\\d+)/cancel'],
   ['put', eventPath], ['get', `${eventPath}/full`], ['put', `${eventPath}/landing`],
   ['post', `${eventPath}/duplicate`],
   ['get', `${eventPath}/participant-emails/audience`], ['post', `${eventPath}/participant-emails`],
@@ -52,6 +53,7 @@ function eventBody(extra = {}) {
 async function fixture(t, participantEmails = {}) {
   const statements = [];
   const duplicates = [];
+  const cancellations = [];
   const events = new Map();
   const users = new Map([
     [7, { id: 7, role: 'admin', enabled: 'Y', deleted: 'N' }],
@@ -123,6 +125,10 @@ async function fixture(t, participantEmails = {}) {
   ].join('\n'), vm.createContext({
     ...require('../services/healthEventPublicHome'),
     buildReservationUrl: (row, lang) => require('../services/healthEventReservation').buildReservationUrl(row, lang, secret),
+    cancelRegistrationAsManager: async (_pool, registrationId, managerId, body) => {
+      cancellations.push({ registrationId, managerId, version: body.reservation_version, appointmentIds: body.expected_appointment_ids });
+      return { status: 'cancelled' };
+    },
     router, jwt, process: { env: { JWT_SECRET: secret } }, logger: { error(message) { throw new Error(message); } },
     mysqlConnection: { promise: () => db }, publicHomeCache: { at: 0 }, participantEmails,
     attachImageUrls: async images => images, fetchForms: async () => [], fetchSlotsWithBooked: async () => [],
@@ -144,8 +150,20 @@ async function fixture(t, participantEmails = {}) {
     });
     return { status: response.status, data: await response.json(), headers: response.headers };
   }
-  return { request, addEvent, events, users, statements, duplicates };
+  return { request, addEvent, events, users, statements, duplicates, cancellations };
 }
+
+test('both staff roles cancel the selected registration using the authenticated manager identity', async t => {
+  const f = await fixture(t);
+  for (const [role, managerId] of [['admin', 7], ['opsmanager', 8]]) {
+    const reply = await f.request('post', '/health-events/registrations/93/cancel', {
+      role, body: { reservation_version: 2, expected_appointment_ids: [12], managerId: 999, registrationId: 998 }
+    });
+    assert.equal(reply.status, 200);
+    assert.deepEqual(reply.data, { status: 'cancelled' });
+    assert.deepEqual(f.cancellations.at(-1), { registrationId: 93, managerId, version: 2, appointmentIds: [12] });
+  }
+});
 
 test('Admin and Ops Manager can create, list, inspect, edit and save a health-event landing', async t => {
   const f = await fixture(t);
@@ -194,6 +212,7 @@ test('Non-managers and unauthenticated users cannot read or mutate health-event 
   const f = await fixture(t);
   const paths = [['get', '/health-events'], ['post', '/health-events'], ['put', '/health-events/1'],
     ['get', '/health-events/1/full'], ['put', '/health-events/1/landing'], ['post', '/health-events/1/duplicate'],
+    ['post', '/health-events/registrations/93/cancel'],
     ['get', '/health-events/1/participant-emails/audience'], ['post', '/health-events/1/participant-emails'],
     ['post', '/health-events/1/participant-emails/preview'], ['post', '/health-events/1/participant-emails/test'],
     ['get', '/health-events/1/participant-emails/latest'], ['get', '/health-events/1/participant-emails/25'],
