@@ -3,6 +3,7 @@
 const { createHmac, timingSafeEqual } = require('node:crypto');
 const { hasEventEnded } = require('./healthEventPublicHome');
 const { medicalServiceLabel } = require('../utils/healthMedicalService');
+const { fetchReplacementSlots } = require('./healthEventAppointments');
 
 function includesReservationLinks(event, eventEnded = hasEventEnded) {
   return event.enabled === 'Y' && !eventEnded(event);
@@ -30,15 +31,18 @@ function readReservationToken(token, secret = process.env.JWT_SECRET) {
   return timingSafeEqual(Buffer.from(expected), Buffer.from(signed)) ? { id: Number(id), version: Number(version) } : null;
 }
 
-async function readReservationSchedule(db, registrationId, includeMedicalService = false) {
+async function readReservationSchedule(db, registrationId, managementView = false) {
   const [dates] = await db.query(
     "SELECT DATE_FORMAT(event_date, '%Y-%m-%d') AS event_date, priority_service FROM health_event_registration_date WHERE registration_id = ? ORDER BY event_date",
     [registrationId]);
   const [appointments] = await db.query(
-    `SELECT s.service_key, ${includeMedicalService ? 'a.medical_service,' : ''} DATE_FORMAT(s.slot_date, '%Y-%m-%d') AS slot_date,
+    `SELECT s.service_key, ${managementView ? 'a.id, a.slot_id, a.status, a.medical_service,' : ''} DATE_FORMAT(s.slot_date, '%Y-%m-%d') AS slot_date,
             TIME_FORMAT(s.start_time, '%H:%i') AS start_time, TIME_FORMAT(s.end_time, '%H:%i') AS end_time
        FROM health_event_appointment a JOIN health_event_slot s ON s.id = a.slot_id
-      WHERE a.registration_id = ? AND a.status = 'booked' ORDER BY s.slot_date, s.start_time, a.id`,
+       JOIN health_event_registration r ON r.id = a.registration_id
+      WHERE a.registration_id = ? AND (a.status = 'booked' ${managementView
+        ? "OR (a.status = 'cancelled' AND (r.reservation_version = 1 OR a.modification_date >= r.submitted_at))" : ''})
+      ORDER BY s.slot_date, s.start_time, a.id`,
     [registrationId]);
   return { dates, appointments };
 }
@@ -51,7 +55,7 @@ class ReservationError extends Error {
   }
 }
 
-async function manageReservation(pool, claims, cancel, hasEventEnded) {
+async function manageReservation(pool, claims, cancel, eventEnded, registrationOpen) {
   const db = await pool.getConnection();
   try {
     await db.beginTransaction();
@@ -61,7 +65,8 @@ async function manageReservation(pool, claims, cancel, hasEventEnded) {
           AND status IN ('registered','cancelled')` + (cancel ? ' FOR UPDATE' : ''), [claims.id, claims.version]);
     if (!registration) throw new ReservationError('INVALID_RESERVATION', 404);
     const [[event]] = await db.query(
-      `SELECT e.name_en, e.name_es, e.enabled, DATE_FORMAT(e.start_date, '%Y-%m-%d') AS start_date,
+      `SELECT e.name_en, e.name_es, e.slug, e.enabled, e.registration_opens_at, e.registration_closes_at,
+              DATE_FORMAT(e.start_date, '%Y-%m-%d') AS start_date,
               DATE_FORMAT(e.end_date, '%Y-%m-%d') AS end_date, e.timezone, l.address, u.firstname
          FROM health_event e JOIN location l ON l.id = e.location_id
          JOIN user u ON u.id = ? AND u.deleted = 'N'
@@ -70,7 +75,7 @@ async function manageReservation(pool, claims, cancel, hasEventEnded) {
     const [[checkin]] = await db.query(
       "SELECT id FROM health_event_scan WHERE registration_id = ? AND scan_type = 'checkin' LIMIT 1",
       [registration.id]);
-    let canCancel = registration.status === 'registered' && includesReservationLinks(event, hasEventEnded) && !checkin;
+    let canCancel = registration.status === 'registered' && includesReservationLinks(event, eventEnded) && !checkin;
     if (cancel && registration.status !== 'cancelled') {
       if (!canCancel) throw new ReservationError('CANCELLATION_CLOSED', 409);
       await db.query("UPDATE health_event_appointment SET status = 'cancelled' WHERE registration_id = ? AND status = 'booked'", [registration.id]);
@@ -79,8 +84,13 @@ async function manageReservation(pool, claims, cancel, hasEventEnded) {
       canCancel = false;
     }
     const schedule = registration.status === 'cancelled' ? { dates: [], appointments: [] } : await readReservationSchedule(db, registration.id, true);
+    const canChange = canCancel && schedule.appointments.length > 0;
+    const slots = canChange ? await fetchReplacementSlots(db, registration.health_event_id, event, schedule.appointments) : [];
     await db.commit();
-    const { firstname, enabled, ...publicEvent } = event;
+    const { firstname, enabled, slug, registration_opens_at, registration_closes_at, ...publicEvent } = event;
+    if (registration.status === 'cancelled' && registrationOpen?.(event)) {
+      publicEvent.registration_url = 'https://bienestarcommunity.org/register/health/' + encodeURIComponent(slug);
+    }
     const appointments = schedule.appointments.map(slot => ({
       ...slot,
       medical_service_label: slot.medical_service ? {
@@ -88,7 +98,7 @@ async function manageReservation(pool, claims, cancel, hasEventEnded) {
         es: medicalServiceLabel(slot.medical_service, 'es')
       } : null
     }));
-    return { status: registration.status, can_cancel: canCancel, participant_firstname: firstname,
+    return { status: registration.status, can_cancel: canCancel, can_change_appointments: canChange, slots, participant_firstname: firstname,
       event: publicEvent, dates: schedule.dates.map(({ event_date }) => ({ event_date })), appointments };
   } catch (error) {
     await db.rollback();

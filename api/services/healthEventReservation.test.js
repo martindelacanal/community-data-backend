@@ -20,13 +20,13 @@ test('reservation links are scoped to one registration version and do not put th
     assert.equal(readReservationToken(invalid, secret), null);
   }
   assert.equal(readReservationToken(token, 'another-secret'), null);
-  assert.match(buildHealthBeneficiaryConfirmationContent({ language: 'es', eventNameEs: 'Clínica', manageUrl: url.toString() }).text, /Ver o cancelar mi reserva/);
+  assert.match(buildHealthBeneficiaryConfirmationContent({ language: 'es', eventNameEs: 'Clínica', manageUrl: url.toString() }).text, /Gestionar mi reserva/);
   assert.ok(buildHealthBeneficiaryConfirmationContent({ language: 'en', eventNameEn: 'Clinic', manageUrl: url.toString() }).html.includes(url.toString()));
 });
 
 function reservationDatabase({ checkedIn = false, failCancel = false } = {}) {
   const registration = { id: 7, user_id: 13, health_event_id: 5, status: 'registered', reservation_version: 1 };
-  const slot = { status: 'booked', service_key: 'dental', slot_date: '2099-12-05', start_time: '10:00', end_time: '10:30' };
+  const slot = { id: 1, slot_id: 10, status: 'booked', service_key: 'dental', slot_date: '2099-12-05', start_time: '10:00', end_time: '10:30' };
   let snapshot;
   let locks = 0;
   const db = {
@@ -39,9 +39,14 @@ function reservationDatabase({ checkedIn = false, failCancel = false } = {}) {
         if (sql.includes('FOR UPDATE')) locks++;
         return [[...(args[0] === registration.id && args[1] === registration.reservation_version ? [{ ...registration }] : [])]];
       }
-      if (sql.includes('FROM health_event e JOIN location')) return [[{ name_es: 'Clínica', name_en: 'Clinic', enabled: 'Y', firstname: 'Ana' }]];
+      if (sql.includes('FROM health_event e JOIN location')) return [[{ name_es: 'Clínica', name_en: 'Clinic', slug: 'clinic', enabled: 'Y', firstname: 'Ana', start_date: '2099-12-05', end_date: '2099-12-06' }]];
       if (sql.includes('FROM health_event_scan')) return [checkedIn ? [{ id: 1 }] : []];
       if (sql.includes('FROM health_event_registration_date')) return [[{ event_date: '2099-12-05', priority_service: 'dental' }]];
+      if (sql.includes('FROM health_event_slot s')) return [[
+        { id: 11, service_key: 'dental', slot_date: '2099-12-06', start_time: '10:00' },
+        { id: 12, service_key: 'vision', slot_date: '2099-12-06', start_time: '10:00' },
+        { id: 13, service_key: 'dental', slot_date: '2099-12-07', start_time: '10:00' }
+      ]];
       if (sql.includes('FROM health_event_appointment')) return [[{ ...slot }]];
       if (sql.startsWith('UPDATE health_event_appointment')) { slot.status = 'cancelled'; return [{}]; }
       if (sql.startsWith('UPDATE health_event_registration')) {
@@ -60,13 +65,19 @@ test('viewing preserves the booking and cancellation atomically frees the slot, 
   assert.equal(view.can_cancel, true);
   assert.equal(view.participant_firstname, 'Ana');
   assert.equal(view.appointments[0].start_time, '10:00');
+  assert.equal(view.can_change_appointments, true);
+  assert.equal(view.appointments[0].slot_id, 10);
+  assert.deepEqual(view.slots.map(slot => slot.id), [11]);
   assert.deepEqual(view.dates, [{ event_date: '2099-12-05' }]);
   assert.equal(f.slot.status, 'booked');
   for (let i = 0; i < 2; i++) {
-    const result = await manageReservation(f.pool, claims, true, () => false);
+    const result = await manageReservation(f.pool, claims, true, () => false, () => true);
     assert.equal(result.status, 'cancelled');
     assert.deepEqual(result.appointments, []);
     assert.equal(result.can_cancel, false);
+    assert.equal(result.event.registration_url, 'https://bienestarcommunity.org/register/health/clinic');
+    assert.deepEqual(result.slots, []);
+    assert.equal(result.can_change_appointments, false);
   }
   assert.equal(f.slot.status, 'cancelled');
   assert.equal(f.registration.status, 'cancelled');
@@ -187,7 +198,7 @@ test('queue sends individualized bilingual details, retries temporary failures a
   await processDueConfirmations(db, async mail => {
     assert.equal(mail.manageUrl, null);
     const { html, text } = buildHealthBeneficiaryConfirmationContent(mail);
-    for (const body of [html, text]) assert.doesNotMatch(body, /Ver o cancelar mi reserva|health-events\/reservation/);
+    for (const body of [html, text]) assert.doesNotMatch(body, /Gestionar mi reserva|health-events\/reservation/);
   }, logger);
   assert.equal(finalState, 'sent');
   active = false;

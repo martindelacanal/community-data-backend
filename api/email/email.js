@@ -1199,7 +1199,7 @@ function buildHealthBeneficiaryConfirmationContent({
   {
     const lang = language === 'es' ? 'es' : 'en';
     const t = HEALTH_BENEFICIARY_CONFIRMATION_I18N[lang];
-    const manageLabel = lang === 'es' ? 'Ver o cancelar mi reserva' : 'View or cancel my reservation';
+    const manageLabel = lang === 'es' ? 'Gestionar mi reserva' : 'Manage my reservation';
     const B = VOLUNTEER_NOTIFICATION_BRAND;
     const eventName = lang === 'es' ? (eventNameEs || eventNameEn) : (eventNameEn || eventNameEs);
 
@@ -1571,7 +1571,7 @@ function buildHealthEventParticipantEmailContent({ subject, message, reservation
   for (const reservation of reservations) {
     const { language, manageUrl } = reservation;
     const title = [reservation.firstname, reservation.eventName].filter(Boolean).join(' · ');
-    const label = language === 'es' ? 'Ver o cancelar mi reserva' : 'View or cancel my reservation';
+    const label = language === 'es' ? 'Gestionar mi reserva' : 'Manage my reservation';
     const schedule = healthAppointmentLines(reservation.appointments, language);
     const lines = [title, ...schedule];
     text.push([...lines, label, manageUrl].join('\n'));

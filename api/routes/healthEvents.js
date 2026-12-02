@@ -50,10 +50,11 @@ const {
 } = require('../utils/postEventSurvey');
 const healthEventAnalytics = require('../services/healthEventAnalytics');
 const healthEventWristbands = require('../services/healthEventWristbands');
-const { manageReservation, readReservationToken, ReservationError } = require('../services/healthEventReservation');
+const { buildReservationUrl, manageReservation, readReservationToken, ReservationError } = require('../services/healthEventReservation');
 const { saveParticipantRegistration } = require('../services/healthEventParticipantRegistration');
 const { medicalServiceRequiredSql } = require('../utils/healthMedicalService');
-const { bookAppointments, readMedicalServiceCounts } = require('../services/healthEventAppointments');
+const { bookAppointments, readMedicalServiceCounts, fetchSlotsWithBooked, fetchReplacementSlots } = require('../services/healthEventAppointments');
+const { changeAppointment, AppointmentChangeError } = require('../services/healthEventAppointmentChange');
 const { withLegacyMedicalQuestions, decodeLegacyMedicalAnswers } = require('../services/healthMedicalLegacyForm');
 const { VolunteerRegistrationError, volunteerApprovalStatus, requestVolunteerRegistration, reviewVolunteerRegistration } = require('../services/healthEventVolunteerRegistration');
 const { DEFAULT_HEALTH_PASSWORD } = require('../services/healthEventConfirmation');
@@ -370,24 +371,6 @@ async function fetchForms(eventId, audience, standId = null) {
     section_order: f.section_order,
     required_before_qr: f.required_before_qr,
     questions: questions.filter(q => q.form_id === f.id).map(questionShape)
-  }));
-}
-
-// includeDisabled: el admin necesita ver TAMBIÉN los horarios deshabilitados
-// (si se ocultan, "desaparecen" de la pantalla y parecen borrados — incidente
-// 06-ago-2026); el formulario público sigue recibiendo solo los habilitados.
-async function fetchSlotsWithBooked(eventId, includeDisabled = false) {
-  const [slots] = await mysqlConnection.promise().query(
-    `SELECT s.id, s.service_key, s.slot_date, TIME_FORMAT(s.start_time, '%H:%i') AS start_time,
-            TIME_FORMAT(s.end_time, '%H:%i') AS end_time, s.capacity, s.enabled,
-            ${medicalServiceRequiredSql} AS requires_medical_service,
-            (SELECT COUNT(*) FROM health_event_appointment a
-             WHERE a.slot_id = s.id AND a.status = 'booked') AS booked
-     FROM health_event_slot s
-     WHERE s.health_event_id = ? ${includeDisabled ? '' : 'AND s.enabled = "Y"'}
-     ORDER BY s.slot_date ASC, s.start_time ASC`, [eventId]);
-  return slots.map(s => ({
-    ...s, slot_date: toSqlDateString(s.slot_date), requires_medical_service: Boolean(s.requires_medical_service)
   }));
 }
 
@@ -735,23 +718,29 @@ function dispatchRegistrationEmails(event, registrationId, audience) {
 
 router.get('/health-events/reservation/open', require('./healthReservationPage').showReservationPage);
 
-function reservationAction(cancel) {
+function reservationAction(action) {
   return async (req, res) => {
     res.set('Cache-Control', 'no-store');
     try {
       const claims = readReservationToken(req.body?.token);
       if (!claims) return res.status(404).json({ error: 'INVALID_RESERVATION' });
-      const result = await manageReservation(mysqlConnection.promise(), claims, cancel, hasEventEnded);
+      const pool = mysqlConnection.promise();
+      if (action === 'change') {
+        const result = await changeAppointment(pool, claims.id, req.body.appointment_id, req.body, { reservationVersion: claims.version });
+        return res.json(result);
+      }
+      const result = await manageReservation(pool, claims, action === 'cancel', hasEventEnded, isRegistrationOpen);
       return res.json(result);
     } catch (error) {
-      if (error instanceof ReservationError) return res.status(error.status).json({ error: error.code });
+      if (error instanceof ReservationError || error instanceof AppointmentChangeError) return res.status(error.status).json({ error: error.code });
       logger.error('Health event reservation error: ' + (error.code || error.name));
       return res.status(500).json({ error: 'INTERNAL' });
     }
   };
 }
-router.post('/health-events/reservation/view', reservationAction(false));
-router.post('/health-events/reservation/cancel', reservationAction(true));
+router.post('/health-events/reservation/view', reservationAction('view'));
+router.post('/health-events/reservation/cancel', reservationAction('cancel'));
+router.post('/health-events/reservation/change', reservationAction('change'));
 
 /**
  * Public-home payload: events flagged by the admin as visible on the public
@@ -874,7 +863,7 @@ router.get('/health-events/:slug/forms', async (req, res) => {
     }
     const open = isRegistrationOpen(event);
     const forms = open ? await fetchForms(event.id, audience) : [];
-    const slots = open && audience === 'beneficiary' ? await fetchSlotsWithBooked(event.id) : [];
+    const slots = open && audience === 'beneficiary' ? await fetchSlotsWithBooked(mysqlConnection.promise(), event.id) : [];
     const displayForms = audience === 'beneficiary' && req.query.medical_service_picker !== 'inline'
       ? withLegacyMedicalQuestions(forms, slots) : forms;
     res.status(200).json({ event: publicEventShape(event), forms: displayForms, slots });
@@ -1288,6 +1277,25 @@ router.get('/health-events/mine', verifyToken, requireBeneficiary, async (req, r
   } catch (error) {
     logger.error('GET /health-events/mine error: ' + error.message);
     res.status(500).json({ error: 'INTERNAL', message: 'Internal server error' });
+  }
+});
+
+router.post('/health-events/:id(\\d+)/my-reservation', verifyToken, requireBeneficiary, async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  try {
+    const [[registration]] = await mysqlConnection.promise().query(
+      `SELECT r.id, r.reservation_version, e.end_date, e.timezone
+       FROM health_event_registration r JOIN health_event e ON e.id = r.health_event_id
+       JOIN user u ON u.id = r.user_id JOIN role ur ON ur.id = u.role_id
+       WHERE r.health_event_id = ? AND r.user_id = ? AND r.registration_role = 'beneficiary'
+         AND r.status = 'registered' AND e.enabled = 'Y'
+         AND u.enabled = 'Y' AND u.deleted = 'N' AND ur.name = 'beneficiary'`,
+      [Number(req.params.id), req.currentUser.id]);
+    if (!registration || hasEventEnded(registration)) return res.status(404).json({ error: 'INVALID_RESERVATION' });
+    return res.json({ url: buildReservationUrl(registration, req.body?.language) });
+  } catch (error) {
+    logger.error('Open own health event reservation: ' + (error.code || error.name));
+    return res.status(500).json({ error: 'INTERNAL' });
   }
 });
 
@@ -2717,7 +2725,7 @@ router.get('/health-events/:id(\\d+)/full', verifyToken, requireAdmin, async (re
     const beneficiaryForms = await fetchForms(id, 'beneficiary');
     const volunteerForms = await fetchForms(id, 'volunteer');
     const checkoutForms = await fetchForms(id, 'checkout');
-    const slots = await fetchSlotsWithBooked(id, true);
+    const slots = await fetchSlotsWithBooked(mysqlConnection.promise(), id, true);
 
     res.status(200).json({
       event: {
@@ -3329,12 +3337,26 @@ router.get('/health-events/:id(\\d+)/registrations/csv', verifyToken, requireAdm
   }
 });
 
+router.post('/health-events/registrations/:registrationId(\\d+)/appointments/:appointmentId(\\d+)/change', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const result = await changeAppointment(mysqlConnection.promise(), Number(req.params.registrationId),
+      Number(req.params.appointmentId), req.body, { managerId: Number(req.currentUser.id) });
+    return res.json(result);
+  } catch (error) {
+    if (error instanceof AppointmentChangeError) return res.status(error.status).json({ error: error.code });
+    logger.error('Change clinic appointment: ' + (error.code || error.name));
+    return res.status(500).json({ error: 'INTERNAL' });
+  }
+});
+
 router.get('/health-events/registrations/:registrationId(\\d+)', verifyToken, requireAdmin, async (req, res) => {
   try {
     const registrationId = Number(req.params.registrationId);
     const [regRows] = await mysqlConnection.promise().query(
-      `SELECT r.*, u.firstname, u.lastname, u.email, u.username, u.phone, u.date_of_birth, u.zipcode
+      `SELECT r.*, u.firstname, u.lastname, u.email, u.username, u.phone, u.date_of_birth, u.zipcode, u.deleted,
+              e.start_date, e.end_date, e.enabled AS event_enabled, e.timezone
        FROM health_event_registration r INNER JOIN user u ON u.id = r.user_id
+       JOIN health_event e ON e.id = r.health_event_id
        WHERE r.id = ? LIMIT 1`, [registrationId]);
     if (!regRows.length) {
       return res.status(404).json({ error: 'NOT_FOUND' });
@@ -3344,10 +3366,12 @@ router.get('/health-events/registrations/:registrationId(\\d+)', verifyToken, re
       'SELECT event_date, priority_service FROM health_event_registration_date WHERE registration_id = ? ORDER BY event_date',
       [registrationId]);
     const [appointments] = await mysqlConnection.promise().query(
-      `SELECT s.service_key, s.slot_date, TIME_FORMAT(s.start_time, '%H:%i') AS start_time,
+      `SELECT a.id, a.slot_id, s.service_key, s.slot_date, TIME_FORMAT(s.start_time, '%H:%i') AS start_time,
               TIME_FORMAT(s.end_time, '%H:%i') AS end_time, a.status, a.medical_service,
+              (a.status = 'booked' OR r.reservation_version = 1 OR a.modification_date >= r.submitted_at) AS current_reservation,
               ${medicalServiceRequiredSql} AS requires_medical_service
        FROM health_event_appointment a INNER JOIN health_event_slot s ON s.id = a.slot_id
+       JOIN health_event_registration r ON r.id = a.registration_id
        WHERE a.registration_id = ? ORDER BY s.slot_date, s.start_time`, [registrationId]);
     const [answers] = await mysqlConnection.promise().query(
       `SELECT a.question_id, q.name_en AS question_en, q.name_es AS question_es, q.question_type,
@@ -3370,6 +3394,12 @@ router.get('/health-events/registrations/:registrationId(\\d+)', verifyToken, re
        LEFT JOIN health_event_stand_service ss ON ss.id = s.service_id
        LEFT JOIN user vu ON vu.id = s.volunteer_user_id
        WHERE s.registration_id = ? ORDER BY s.scanned_at`, [registrationId]);
+
+    const canManage = registration.registration_role === 'beneficiary' && registration.status === 'registered'
+      && registration.deleted === 'N' && registration.event_enabled === 'Y' && !hasEventEnded(registration)
+      && !scans.some(scan => scan.scan_type === 'checkin');
+    const availableSlots = canManage ? await fetchReplacementSlots(mysqlConnection.promise(), registration.health_event_id,
+      registration, appointments.filter(appointment => appointment.current_reservation)) : [];
 
     // Volunteer movement history: every stand/service session ever started
     // (rows are soft-ended with ended_at, never deleted).
@@ -3407,8 +3437,11 @@ router.get('/health-events/registrations/:registrationId(\\d+)', verifyToken, re
         zipcode: registration.zipcode
       },
       dates: dates.map(d => ({ event_date: toSqlDateString(d.event_date), priority_service: d.priority_service })),
+      can_manage_appointments: canManage,
+      available_slots: availableSlots,
       appointments: appointments.map(a => ({
-        ...a, slot_date: toSqlDateString(a.slot_date), requires_medical_service: Boolean(a.requires_medical_service)
+        ...a, current_reservation: Boolean(a.current_reservation), slot_date: toSqlDateString(a.slot_date),
+        requires_medical_service: Boolean(a.requires_medical_service)
       })),
       answers,
       scans,
@@ -3766,7 +3799,7 @@ router.put('/health-events/:id(\\d+)/slots', verifyToken, requireAdmin, async (r
     }
 
     await connection.commit();
-    res.status(200).json({ slots: await fetchSlotsWithBooked(id, true) });
+    res.status(200).json({ slots: await fetchSlotsWithBooked(mysqlConnection.promise(), id, true) });
   } catch (error) {
     if (connection) {
       try { await connection.rollback(); } catch (e) { /* noop */ }

@@ -30,6 +30,17 @@
     #question button { margin: .25rem .25rem 0 0; }
     #confirm { background: #a82457; border-color: #a82457; color: white; }
     #actions { margin-top: 1.5rem; }
+    #slot-list { list-style: none; padding: 0; }
+    #slot-list li { border-bottom: 1px solid #dce9e9; padding: .7rem 0; }
+    #slot-list p { margin: 0; }
+    .slot-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin: .65rem 0 .2rem; }
+    #editor { padding: 1rem; margin-top: .65rem; background: #f2f9f9; border-radius: .7rem; }
+    #editor label { display: block; font-weight: 650; }
+    #editor select { width: 100%; min-height: 2.8rem; margin: .25rem 0; padding: .35rem; font: inherit; background: white; color: inherit; }
+    #editor select:focus-visible { outline: 3px solid #006a83; outline-offset: 3px; }
+    #save-appointment { background: #205962; color: white; }
+    #editor p { margin-bottom: .5rem; }
+    #register-again { display: inline-block; margin-top: .6rem; font-weight: 650; }
     footer { border-top: 1px solid #dce9e9; margin-top: 1.75rem; padding-top: 1rem; font-size: .9rem; }
     a { color: #175d6b; }
   </style>
@@ -39,12 +50,31 @@
     <header><strong>Bienestar Community</strong><button id="language" type="button">Español</button></header>
     <article>
       <h1 id="title">Your reservation</h1>
-      <p id="status" role="status"></p>
+      <p id="status" role="status" tabindex="-1"></p>
       <button id="retry" type="button" hidden></button>
+      <a id="account" href="https://bienestarcommunity.org/beneficiary/home" hidden></a>
       <section id="details" hidden>
         <h2 id="event"></h2>
         <dl id="facts"></dl>
-        <section id="slots" hidden><h3 id="slots-title"></h3><ul id="slot-list"></ul></section>
+        <a id="register-again" hidden></a>
+        <section id="slots" hidden>
+          <h3 id="slots-title" tabindex="-1"></h3>
+          <ul id="slot-list"></ul>
+          <section id="editor" aria-labelledby="edit-title" hidden>
+            <h3 id="edit-title" tabindex="-1"></h3>
+            <p id="current-appointment"></p>
+            <p id="cancel-note" hidden></p>
+            <div id="picker" hidden>
+              <label for="new-slot" id="picker-label"></label>
+              <select id="new-slot"></select>
+              <p id="no-slots" hidden></p>
+            </div>
+            <div class="slot-actions">
+              <button id="save-appointment" type="button"></button>
+              <button id="close-editor" type="button"></button>
+            </div>
+          </section>
+        </section>
       </section>
       <section id="actions" hidden>
         <button id="cancel" type="button"></button>
@@ -70,20 +100,34 @@
         en: {
           title: 'Your reservation', loading: 'Loading your reservation…', active: 'Your registration is confirmed.',
           closed: 'Your registration is confirmed. Contact the clinic if you need to make a change.',
-          cancelled: 'Your reservation has been cancelled.', invalid: 'Open the link in your most recent confirmation email to view your reservation.',
+          cancelled: 'Your reservation has been cancelled.', invalid: 'Open your reservation from Health events in your Bienestar account or use the link in your latest confirmation email.', account: 'Go to my Bienestar account',
           failed: 'We could not check the current status of your reservation.', retry: 'Check again', busy: 'Cancelling your reservation…',
           participant: 'Participant', dates: 'Dates', address: 'Location', slots: 'Your appointments', timezone: 'Clinic time zone',
-          cancel: 'Cancel reservation', question: 'Cancel this reservation?', warning: 'Cancelling releases all appointments on this registration.',
-          keep: 'Keep reservation', confirm: 'Yes, cancel reservation', help: 'Need help?', dental: 'Dental', vision: 'Vision'
+          cancel: 'Cancel entire registration', question: 'Cancel your entire registration?', warning: 'Cancelling releases all appointments on this registration.',
+          keep: 'Keep registration', confirm: 'Yes, cancel entire registration', registerAgain: 'Register again with your existing account', help: 'Need help?', dental: 'Dental', vision: 'Vision', medical: 'Medical',
+          booked: 'Booked', cancelledSlot: 'Cancelled', reschedule: 'Reschedule appointment', rebook: 'Book again', cancelSlot: 'Cancel appointment',
+          rescheduleTitle: 'Choose a new appointment', rebookTitle: 'Book this appointment again', cancelTitle: 'Cancel this appointment?',
+          cancelNote: 'Your event registration and any other appointments will stay active.', choose: 'Available dates and times', select: 'Choose a date and time',
+          none: 'There are no available times for this service.', save: 'Confirm new appointment', confirmSlotCancel: 'Yes, cancel this appointment', back: 'Go back',
+          saving: 'Updating your appointment…', moved: 'Your appointment has been rescheduled.', rebooked: 'Your appointment is booked.',
+          removed: 'Your appointment has been cancelled. Your event registration is still active.',
+          conflict: 'Availability or your reservation has changed. Review the latest details below.', changeFailed: 'We could not confirm the change. Review your current reservation below.'
         },
         es: {
           title: 'Tu reserva', loading: 'Cargando tu reserva…', active: 'Tu inscripción está confirmada.',
           closed: 'Tu inscripción está confirmada. Si necesitas hacer un cambio, comunícate con la clínica.',
-          cancelled: 'Tu reserva está cancelada.', invalid: 'Abre el enlace de tu correo de confirmación más reciente para consultar tu reserva.',
+          cancelled: 'Tu reserva está cancelada.', invalid: 'Abre tu reserva desde Eventos de salud en tu cuenta de Bienestar o usa el enlace de tu correo de confirmación más reciente.', account: 'Ir a mi cuenta de Bienestar',
           failed: 'No pudimos comprobar el estado actual de tu reserva.', retry: 'Volver a consultar', busy: 'Cancelando tu reserva…',
           participant: 'Participante', dates: 'Fechas', address: 'Lugar', slots: 'Tus turnos', timezone: 'Zona horaria de la clínica',
-          cancel: 'Cancelar reserva', question: '¿Quieres cancelar esta reserva?', warning: 'Al cancelar, se liberan todos los turnos de esta inscripción.',
-          keep: 'Conservar reserva', confirm: 'Sí, cancelar reserva', help: '¿Necesitas ayuda?', dental: 'Dental', vision: 'Visión'
+          cancel: 'Cancelar toda la inscripción', question: '¿Quieres cancelar toda tu inscripción?', warning: 'Al cancelar, se liberan todos los turnos de esta inscripción.',
+          keep: 'Conservar la inscripción', confirm: 'Sí, cancelar toda la inscripción', registerAgain: 'Volver a inscribirme con mi cuenta', help: '¿Necesitas ayuda?', dental: 'Dental', vision: 'Visión', medical: 'Atención médica',
+          booked: 'Reservado', cancelledSlot: 'Cancelado', reschedule: 'Reprogramar turno', rebook: 'Volver a reservar', cancelSlot: 'Cancelar turno',
+          rescheduleTitle: 'Elige un nuevo turno', rebookTitle: 'Volver a reservar este turno', cancelTitle: '¿Quieres cancelar este turno?',
+          cancelNote: 'Tu inscripción al evento y tus demás turnos seguirán activos.', choose: 'Fechas y horarios disponibles', select: 'Elige una fecha y hora',
+          none: 'No hay horarios disponibles para este servicio.', save: 'Confirmar nuevo turno', confirmSlotCancel: 'Sí, cancelar este turno', back: 'Volver',
+          saving: 'Actualizando tu turno…', moved: 'Se reprogramó tu turno.', rebooked: 'Tu turno está reservado.',
+          removed: 'Se canceló tu turno. Tu inscripción al evento sigue activa.',
+          conflict: 'Cambió la disponibilidad o tu reserva. Revisa los datos actualizados a continuación.', changeFailed: 'No pudimos confirmar el cambio. Revisa el estado actual de tu reserva.'
         }
       };
       const el = id => document.getElementById(id);
@@ -91,12 +135,16 @@
       let state = 'loading';
       let asking = false;
       let busy = false;
+      let editor = null;
+      let notice = '';
 
       function formatDate(day) {
-        return new Intl.DateTimeFormat(lang, { dateStyle: 'long', timeZone: 'UTC' }).format(new Date(day + 'T12:00:00Z'));
+        return new Intl.DateTimeFormat(lang, { dateStyle: 'full', timeZone: 'UTC' }).format(new Date(day + 'T12:00:00Z'));
       }
       function formatTime(time) {
-        return time ? time.slice(0, 5) : '';
+        if (!time) return '';
+        return new Intl.DateTimeFormat(lang, { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' })
+          .format(new Date('2000-01-01T' + time.slice(0, 5) + ':00Z'));
       }
       function addFact(label, value) {
         if (!value) return;
@@ -106,6 +154,90 @@
         detail.textContent = value;
         el('facts').append(term, detail);
       }
+      function slotSchedule(slot) {
+        const time = [formatTime(slot.start_time), formatTime(slot.end_time)].filter(Boolean).join(' – ');
+        return [formatDate(slot.slot_date), time].filter(Boolean).join(' · ');
+      }
+      function appointmentLabel(appointment) {
+        const t = copy[lang];
+        const service = appointment.medical_service_label?.[lang] || (['dental', 'vision', 'medical'].includes(appointment.service_key)
+          ? t[appointment.service_key] : appointment.service_key);
+        return [service, slotSchedule(appointment)].filter(Boolean).join(' · ');
+      }
+      function availableSlots(appointment) {
+        return (reservation.slots || []).filter(slot =>
+          slot.service_key === appointment.service_key && (slot.capacity == null || Number(slot.capacity) > Number(slot.booked))
+          && (slot.enabled === 'Y' || slot.enabled === true || slot.enabled === 1)
+          && Boolean(slot.requires_medical_service) === Boolean(appointment.medical_service)
+          && !(appointment.status === 'booked' && appointment.slot_id === slot.id)
+          && !reservation.appointments.some(other => other.id !== appointment.id && other.status === 'booked'
+            && other.slot_date === slot.slot_date && other.start_time < slot.end_time && slot.start_time < other.end_time)
+        );
+      }
+      function appointmentButton(action, text, appointment, label) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.id = 'appointment-' + action + '-' + appointment.id;
+        button.textContent = text;
+        button.setAttribute('aria-label', text + ' · ' + label);
+        button.disabled = busy;
+        button.onclick = () => {
+          editor = { action, appointment, slotId: '', opener: button.id };
+          asking = false;
+          notice = '';
+          render();
+          el('edit-title').focus();
+        };
+        return button;
+      }
+      function renderAppointments(appointments) {
+        const t = copy[lang];
+        el('slot-list').replaceChildren();
+        for (const appointment of appointments) {
+          const item = document.createElement('li');
+          const summary = document.createElement('p');
+          const booked = appointment.status !== 'cancelled';
+          const label = appointmentLabel(appointment);
+          summary.textContent = label + ' · ' + (booked ? t.booked : t.cancelledSlot);
+          item.append(summary);
+          if (reservation.can_change_appointments && !editor && !asking) {
+            const buttons = document.createElement('div');
+            buttons.className = 'slot-actions';
+            if (booked) {
+              buttons.append(appointmentButton('reschedule', t.reschedule, appointment, label),
+                appointmentButton('cancel', t.cancelSlot, appointment, label));
+            } else {
+              buttons.append(appointmentButton('rebook', t.rebook, appointment, label));
+            }
+            item.append(buttons);
+          }
+          el('slot-list').append(item);
+        }
+        el('editor').hidden = !editor;
+        if (!editor) return;
+        const { action, appointment } = editor;
+        const cancelling = action === 'cancel';
+        el('edit-title').textContent = cancelling ? t.cancelTitle : action === 'rebook' ? t.rebookTitle : t.rescheduleTitle;
+        el('current-appointment').textContent = appointmentLabel(appointment);
+        el('cancel-note').hidden = !cancelling;
+        el('cancel-note').textContent = t.cancelNote;
+        el('picker').hidden = cancelling;
+        if (!cancelling) {
+          const options = availableSlots(appointment);
+          const select = el('new-slot');
+          select.replaceChildren(new Option(t.select, ''));
+          for (const slot of options) select.append(new Option(slotSchedule(slot), String(slot.id)));
+          select.value = editor.slotId;
+          select.disabled = busy || !options.length;
+          el('picker-label').textContent = t.choose;
+          el('no-slots').textContent = t.none;
+          el('no-slots').hidden = options.length > 0;
+        }
+        el('save-appointment').textContent = cancelling ? t.confirmSlotCancel : t.save;
+        el('save-appointment').disabled = busy || (!cancelling && !editor.slotId);
+        el('close-editor').textContent = t.back;
+        el('close-editor').disabled = busy;
+      }
       function render() {
         const t = copy[lang];
         document.documentElement.lang = lang;
@@ -114,11 +246,13 @@
         el('language').textContent = lang === 'es' ? 'English' : 'Español';
         el('language').lang = lang === 'es' ? 'en' : 'es';
         el('help').textContent = t.help;
-        el('status').textContent = t[state];
+        el('status').textContent = [t[notice], t[state]].filter(Boolean).join(' ');
         el('retry').hidden = state !== 'failed';
         el('retry').textContent = t.retry;
+        el('account').hidden = state !== 'invalid';
+        el('account').textContent = t.account;
         el('details').hidden = !reservation;
-        el('actions').hidden = !reservation?.can_cancel || (state !== 'active' && state !== 'busy');
+        el('actions').hidden = !reservation?.can_cancel || !!editor || (state !== 'active' && state !== 'busy');
         el('cancel').hidden = asking;
         el('question').hidden = !asking;
         el('cancel').textContent = t.cancel;
@@ -130,6 +264,10 @@
         if (!reservation) return;
         const { event, participant_firstname, dates, appointments } = reservation;
         el('event').textContent = event['name_' + lang] || event.name_en || event.name_es;
+        const registerAgain = el('register-again');
+        registerAgain.textContent = t.registerAgain;
+        registerAgain.hidden = state !== 'cancelled' || !event.registration_url;
+        if (!registerAgain.hidden) registerAgain.href = event.registration_url;
         el('facts').replaceChildren();
         addFact(t.participant, participant_firstname);
         const days = dates.length ? dates.map(d => d.event_date) : [event.start_date, event.end_date];
@@ -138,48 +276,76 @@
         addFact(t.timezone, appointments.length ? event.timezone : '');
         el('slots-title').textContent = t.slots;
         el('slots').hidden = !appointments.length || state === 'cancelled';
-        el('slot-list').replaceChildren();
-        for (const slot of appointments) {
-          const item = document.createElement('li');
-          const service = ['dental', 'vision'].includes(slot.service_key) ? t[slot.service_key] : slot.service_key;
-          const time = [formatTime(slot.start_time), formatTime(slot.end_time)].filter(Boolean).join(' – ');
-          item.textContent = [slot.medical_service_label?.[lang] || service, formatDate(slot.slot_date), time].filter(Boolean).join(' · ');
-          el('slot-list').append(item);
-        }
+        renderAppointments(appointments);
       }
-      async function request(action) {
-        if (busy) return;
-        if (!token) { state = 'invalid'; render(); return; }
-        busy = true;
-        state = action === 'cancel' ? 'busy' : 'loading';
-        render();
+      async function post(action, payload = {}) {
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 30000);
         try {
           const response = await fetch('./' + action, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-            credentials: 'omit', cache: 'no-store', body: JSON.stringify({token}), signal: controller.signal });
-          if (response.ok) {
-            reservation = await response.json();
-            state = reservation.status === 'cancelled' ? 'cancelled' : reservation.can_cancel ? 'active' : 'closed';
-          } else if (action === 'cancel' && response.status === 409) {
-            reservation.can_cancel = false;
-            state = 'closed';
-          } else {
-            reservation = null;
-            state = response.status === 404 || response.status === 400 ? 'invalid' : 'failed';
-          }
-        } catch {
-          reservation = null;
-          state = 'failed';
+            credentials: 'omit', cache: 'no-store', body: JSON.stringify({token, ...payload}), signal: controller.signal });
+          if (!response.ok) throw Object.assign(new Error('Request failed'), { status: response.status });
+          return await response.json();
         } finally {
           clearTimeout(timer);
+        }
+      }
+      async function request(action, payload = {}) {
+        if (busy) return;
+        if (!token) { state = 'invalid'; render(); return; }
+        busy = true;
+        notice = '';
+        state = action === 'change' ? 'saving' : action === 'cancel' ? 'busy' : 'loading';
+        render();
+        try {
+          try {
+            const result = await post(action, payload);
+            if (action === 'change') {
+              reservation = await post('view');
+              notice = { reschedule: 'moved', rebook: 'rebooked', cancel: 'removed' }[payload.action];
+            } else {
+              reservation = result;
+            }
+          } catch (error) {
+            if (action === 'view') throw error;
+            // A timeout can follow a committed change. Read the latest state before enabling another submission.
+            reservation = await post('view');
+            notice = error.status === 409 ? 'conflict' : 'changeFailed';
+          }
+          state = reservation.status === 'cancelled' ? 'cancelled' : (reservation.can_cancel || reservation.can_change_appointments) ? 'active' : 'closed';
+        } catch (error) {
+          reservation = null;
+          state = error.status === 404 || error.status === 400 ? 'invalid' : 'failed';
+        } finally {
           busy = asking = false;
+          editor = null;
           render();
+          if (action !== 'view') el('status').focus();
         }
       }
       el('language').onclick = () => { lang = lang === 'es' ? 'en' : 'es'; render(); };
       el('retry').onclick = () => request('view');
-      el('cancel').onclick = () => { asking = true; render(); el('question-title').focus(); };
+      el('new-slot').onchange = () => {
+        if (!editor || busy) return;
+        editor.slotId = el('new-slot').value;
+        el('save-appointment').disabled = !editor.slotId;
+      };
+      el('close-editor').onclick = () => {
+        if (!editor || busy) return;
+        const opener = editor.opener;
+        editor = null;
+        render();
+        el(opener)?.focus();
+      };
+      el('save-appointment').onclick = () => {
+        if (!editor || busy) return;
+        const { action, appointment, slotId } = editor;
+        if (action !== 'cancel' && !slotId) return;
+        const payload = { appointment_id: appointment.id, expected_slot_id: appointment.slot_id, action };
+        if (action !== 'cancel') payload.slot_id = Number(slotId);
+        return request('change', payload);
+      };
+      el('cancel').onclick = () => { asking = true; notice = ''; render(); el('question-title').focus(); };
       el('keep').onclick = () => { asking = false; render(); el('cancel').focus(); };
       el('confirm').onclick = () => { if (asking) request('cancel'); };
       request('view');

@@ -71,6 +71,11 @@ async function fixture(t, participantEmails = {}) {
       const params = Array.from(rawParams);
       statements.push({ sql, params });
       const flat = sql.replace(/\s+/g, ' ').trim();
+      if (flat.startsWith('SELECT r.id, r.reservation_version, e.end_date')) {
+        assert.match(flat, /r.health_event_id = \? AND r.user_id = \?/);
+        assert.match(flat, /u.enabled = 'Y' AND u.deleted = 'N' AND ur.name = 'beneficiary'/);
+        return [params[0] === 41 && params[1] === 7 ? [{ id: 93, reservation_version: 2, end_date: '2099-01-02' }] : []];
+      }
       if (/FROM user u INNER JOIN role/.test(flat)) {
         const user = users.get(Number(params[0]));
         if (!user) return [[]];
@@ -113,9 +118,11 @@ async function fixture(t, participantEmails = {}) {
   vm.runInContext([
     ...helpers.map(functionSource), roleConstants, validationConstants,
     routeSource('get', '/health-events/landing/:slug'),
+    routeSource('post', `${eventPath}/my-reservation`),
     ...adminRoutes.map(([method, route]) => routeSource(method, route)),
   ].join('\n'), vm.createContext({
     ...require('../services/healthEventPublicHome'),
+    buildReservationUrl: (row, lang) => require('../services/healthEventReservation').buildReservationUrl(row, lang, secret),
     router, jwt, process: { env: { JWT_SECRET: secret } }, logger: { error(message) { throw new Error(message); } },
     mysqlConnection: { promise: () => db }, publicHomeCache: { at: 0 }, participantEmails,
     attachImageUrls: async images => images, fetchForms: async () => [], fetchSlotsWithBooked: async () => [],
@@ -167,6 +174,20 @@ test('Admin and Ops Manager can create, list, inspect, edit and save a health-ev
     assert.deepEqual(preview.data.event.landing_json, landing);
     assert.equal(preview.data.event.is_preview, true);
   }
+});
+
+test('a signed-in beneficiary can open only their own reservation, without an email address', async t => {
+  const f = await fixture(t);
+  const path = '/health-events/41/my-reservation';
+  assert.equal((await f.request('post', path)).status, 401);
+  assert.equal((await f.request('post', path, { role: 'admin' })).status, 403);
+  const response = await f.request('post', path, { role: 'beneficiary', body: { language: 'es', user_id: 20, registration_id: 14 } });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('cache-control'), /no-store/);
+  const link = new URL(response.data.url);
+  assert.equal(link.searchParams.get('lang'), 'es');
+  assert.deepEqual(require('../services/healthEventReservation').readReservationToken(link.hash.slice(1), secret), { id: 93, version: 2 });
+  assert.equal((await f.request('post', '/health-events/40/my-reservation', { role: 'beneficiary' })).status, 404);
 });
 
 test('Non-managers and unauthenticated users cannot read or mutate health-event management routes', async t => {

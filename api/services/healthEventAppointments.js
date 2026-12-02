@@ -1,6 +1,31 @@
 'use strict';
 
 const { medicalServiceRequiredSql, medicalServiceForBooking, medicalServiceCodes } = require('../utils/healthMedicalService');
+const { toSqlDateString, nowInTimezone } = require('./healthEventPublicHome');
+
+async function fetchSlotsWithBooked(db, eventId, includeDisabled = false) {
+  const [slots] = await db.query(
+    `SELECT s.id, s.service_key, s.slot_date, TIME_FORMAT(s.start_time, '%H:%i') AS start_time,
+            TIME_FORMAT(s.end_time, '%H:%i') AS end_time, s.capacity, s.enabled,
+            ${medicalServiceRequiredSql} AS requires_medical_service,
+            (SELECT COUNT(*) FROM health_event_appointment a
+             WHERE a.slot_id = s.id AND a.status = 'booked') AS booked
+     FROM health_event_slot s
+     WHERE s.health_event_id = ? ${includeDisabled ? '' : 'AND s.enabled = "Y"'}
+     ORDER BY s.slot_date ASC, s.start_time ASC`, [eventId]);
+  return slots.map(s => ({
+    ...s, slot_date: toSqlDateString(s.slot_date), requires_medical_service: Boolean(s.requires_medical_service)
+  }));
+}
+
+async function fetchReplacementSlots(db, eventId, event, appointments) {
+  if (!appointments.length) return [];
+  const services = new Set(appointments.map(slot => slot.service_key));
+  const now = nowInTimezone(event.timezone);
+  const slots = await fetchSlotsWithBooked(db, eventId);
+  return slots.filter(slot => services.has(slot.service_key) && slot.slot_date >= toSqlDateString(event.start_date)
+    && slot.slot_date <= toSqlDateString(event.end_date) && slot.slot_date + ' ' + slot.start_time + ':00' > now);
+}
 
 async function bookAppointments(connection, registrationId, appointments, eventId) {
   for (const appointment of appointments || []) {
@@ -51,4 +76,4 @@ async function readMedicalServiceCounts(db, eventId) {
     Array.from(counts, ([medical_service, booked]) => ({ slot_date, medical_service, booked })));
 }
 
-module.exports = { bookAppointments, readMedicalServiceCounts };
+module.exports = { bookAppointments, readMedicalServiceCounts, fetchSlotsWithBooked, fetchReplacementSlots };
