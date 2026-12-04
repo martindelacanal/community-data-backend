@@ -587,8 +587,20 @@ function isMailchimpMemberExistsError(err) {
   }
 }
 
-router.post('/signup', async (req, res) => {
+router.post('/signup', (req, res) => registerBeneficiary(req, res));
+
+router.post('/delivery/signup-with-pickup', verifyToken, (req, res) => {
+  const worker = JSON.parse(req.data.data);
+  const workerId = normalizeDeliveryIdentifier(worker.id);
+  if (worker.role !== 'delivery' || !workerId) return res.sendStatus(403);
+  return registerBeneficiary(req, res, workerId);
+});
+
+async function registerBeneficiary(req, res, deliveringUserId = null) {
   const firstForm = req.body.firstForm || {};
+  if (deliveringUserId && !validBirthDate(firstForm.dateOfBirth)) {
+    return res.status(400).json({ code: 'INVALID_BIRTH_DATE' });
+  }
   if (!validPersonName(firstForm.firstName) || !validPersonName(firstForm.lastName)) {
     return res.status(400).json({ code: 'INVALID_NAME_CHARACTERS' });
   }
@@ -643,7 +655,6 @@ router.post('/signup', async (req, res) => {
 
   const role_id = 5;
   let username = firstForm.username || null;
-  let passwordHash = await bcryptjs.hash(firstForm.password, 8);
   const firstname = firstForm.firstName || null;
   const lastname = firstForm.lastName || null;
   const dateOfBirth = firstForm.dateOfBirth || null;
@@ -668,6 +679,7 @@ router.post('/signup', async (req, res) => {
   let identityLock;
 
   try {
+    const passwordHash = await bcryptjs.hash(firstForm.password, 8);
     // Obtener conexión y iniciar transacción
     connection = await mysqlConnection.promise().getConnection();
     if (validBirthDate(firstForm.dateOfBirth)) identityLock = await lockParticipantIdentity(connection, firstForm);
@@ -677,11 +689,27 @@ router.post('/signup', async (req, res) => {
       return res.status(409).json({ code: 'PARTICIPANT_EXISTS' });
     }
 
-    // Buscar client_id asociado a la location
-    const [rows_client_id] = await connection.query('SELECT client_id FROM client_location WHERE location_id = ?', [location_id]);
-    let client_id = null;
-    if (rows_client_id.length > 0) {
-      client_id = rows_client_id[0].client_id;
+    let client_id;
+    if (deliveringUserId) {
+      // Use the worker's active shift and lock it until registration and pickup commit.
+      const [shifts] = await connection.query(
+        `SELECT u.client_id FROM user u JOIN role r ON r.id = u.role_id
+         JOIN client_location cl ON cl.location_id = u.location_id AND cl.client_id = u.client_id
+         WHERE u.id = ? AND r.name = 'delivery' AND u.enabled = 'Y' AND u.deleted = 'N'
+           AND u.user_status_id = 3 AND u.location_id = ? AND u.client_id = ?
+           AND (SELECT dl.offboarding_date IS NULL AND dl.location_id = u.location_id
+                    AND dl.client_id = u.client_id AND dl.creation_date > NOW() - INTERVAL 8 HOUR
+                FROM delivery_log dl WHERE dl.user_id = u.id AND dl.operation_id = 3
+                ORDER BY dl.creation_date DESC, dl.id DESC LIMIT 1)
+         LIMIT 1 FOR UPDATE`, [deliveringUserId, location_id, req.body.pickupClientId]);
+      if (!shifts.length) {
+        await connection.rollback();
+        return res.status(409).json({ code: 'PICKUP_SHIFT_CHANGED' });
+      }
+      client_id = shifts[0].client_id;
+    } else {
+      const [clients] = await connection.query('SELECT client_id FROM client_location WHERE location_id = ?', [location_id]);
+      client_id = clients[0]?.client_id ?? null;
     }
 
     // Insertar usuario
@@ -722,7 +750,7 @@ router.post('/signup', async (req, res) => {
 
     // Insertar en tabla client_user si client_id no es null
     if (client_id) {
-      const [rows_client_user] = await connection.query('insert into client_user(client_id, user_id) values(?,?)', [client_id, user_id]);
+      const [rows_client_user] = await connection.query('insert into client_user(client_id, user_id, checked) values(?,?,?)', [client_id, user_id, deliveringUserId ? 'Y' : 'N']);
       if (rows_client_user.affectedRows === 0) {
         throw new Error('No se pudo crear la relación client_user');
       }
@@ -804,6 +832,11 @@ router.post('/signup', async (req, res) => {
       return res.status(requiredValidationError.status).json(requiredValidationError.payload);
     }
 
+    if (deliveringUserId) {
+      await connection.query(
+        "INSERT INTO delivery_beneficiary(client_id, delivering_user_id, receiving_user_id, location_id, approved) VALUES(?,?,?,?,'Y')",
+        [client_id, deliveringUserId, user_id, location_id]);
+    }
     await connection.commit();
     if (identityLock) { await connection.query('SELECT RELEASE_LOCK(?)', [identityLock]); identityLock = null; }
 
@@ -905,7 +938,7 @@ router.post('/signup', async (req, res) => {
       connection.release();
     }
   }
-});
+}
 
 router.post('/mailchimp/retry-failed', async (req, res) => {
 
