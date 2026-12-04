@@ -4,7 +4,7 @@ This module accepts training records for newly generated `CPTEST-` fixtures only
 
 ## Deployment
 
-Run `node scripts/migrateClinicalSandbox.js --target=development` first. Production uses the explicit `--target=production` target only after review. The additive migration creates eight private tables; its rerun also adds the finalization context column if the first pilot schema was already installed. It does not grant access or create a sandbox event.
+Run `node scripts/migrateClinicalSandbox.js --target=development` first. The production deploy runs the same migration with `--target=runtime` on the application host before restarting the API. The migration verifies nine private tables and adds the finalization context, patient deletion and audit columns to older installations. It can run repeatedly.
 
 Configure these values through the deployment's secret/configuration mechanism; never commit their values:
 
@@ -31,6 +31,7 @@ All API paths below start with `/api/clinical-sandbox` and use the existing Bear
 | `POST /events/:eventId/grants` | `{user_id,specialties,can_write,can_finalize}`; finalize requires write. |
 | `DELETE /events/:eventId/grants/:userId` | Revokes access for the next request, even with an existing JWT. |
 | `GET /patients` or `/events/:eventId/patients` | `{patients}` accessible fictitious fixtures. |
+| `DELETE /events/:eventId/patients/:patientId` | An admin or operations manager confirms the selected test ID and its last four characters. Returns 204 on success or a matching retry, and 409 if a native finalization is pending. |
 | `POST /events/:eventId/patients` | Creates a fictional patient in the selected event. Send `display_name`, `date_of_birth`, `idempotency_key` and `synthetic_confirmed:true`. Optional fields are `sex` (Male, Female or Unknown) and `manual_id`. Returns `{patient}` with the unique `synthetic_code`. |
 | `GET /patients/:patientId/records` | `{records}` filtered by current event/specialty access; usable after event dates. |
 | `GET /patients/:patientId/export` | Audited JSON attachment with schema version, unit map and accessible history. `/records/export` is an alias. |
@@ -39,18 +40,30 @@ All API paths below start with `/api/clinical-sandbox` and use the existing Bear
 | `GET /events/:eventId/records/:recordId` | `{record}` with attachment metadata and finalization state. |
 | `PATCH /events/:eventId/records/:recordId` | `{revision,data,synthetic_confirmed:true}` replaces draft fields with optimistic concurrency. |
 | `GET /events/:eventId/records/:recordId/revisions` | `{revisions}` append-only snapshots with actor/action/time. |
-| `POST /events/:eventId/records/:recordId/finalize` | `{revision,idempotency_key,synthetic_confirmed:true}`; assessment and plan required, real native save required. |
+| `POST /events/:eventId/records/:recordId/finalize` | `{revision,idempotency_key,synthetic_confirmed:true}`; clinical answers optional, explicit review and native save required. |
 | `POST /events/:eventId/records/:recordId/amendments` | `{reason,data,idempotency_key,synthetic_confirmed:true}` creates a new draft referencing an immutable final. |
 | `POST /events/:eventId/records/:recordId/attachments` | Multipart `file` and `synthetic_confirmed=true`; final native record required. |
 | `GET /events/:eventId/records/:recordId/attachments/:attachmentId/download` | Authorized, audited native-document download with integrity check. |
 | `POST /events/:eventId/feedback` | `{category,message,rating?}`; categories usability, clinical_form, technical, other. |
 | `GET /events/:eventId/feedback` | Manager-only `{feedback}`. |
 
+Deleting a fictional patient removes the profile, visits and attachments from the clinical pilot UI, reports and export routes. The application records the time and operator in the patient row and adds a patient-specific audit event. The original test ID stays reserved. Native OpenEMR records and finalized forms remain intact. An authorized database operator can restore application visibility by clearing both deletion fields on the exact event and patient and recording the recovery in the audit trail in the same transaction.
+
 History and export also have `/events/:eventId/patients/:patientId/...` forms. Record IDs are UUID strings; event/patient/user IDs are integers. No patient names or record contents belong in URLs, telemetry or logs. All clinical responses set `Cache-Control: no-store, private`.
 
 Fictional names can repeat. Manual IDs start with a letter or digit and allow up to 40 ASCII letters, digits and hyphens after the optional `CPTEST-` prefix. The server returns the prefix and converts the suffix to uppercase. A duplicate manual ID returns `409 PATIENT_ID_IN_USE`. For an automatic ID, omit `manual_id` and reuse the submission's random idempotency key on retry. The server returns the same patient for an exact automatic retry. The event, actor and key together identify that submission.
 
 Structured schema version 1 is implemented in `api/services/clinicalValidation.js`: common notes, dated follow-up, medications/allergies, explicit not-assessed fields, general/clearance vitals with named units, dental tooth notation and entries, optometry eyes, and clearance decision/restrictions. Missing values are preserved as absent/null; the module produces no clinical recommendation. Unknown fields, invalid measurement ranges and ambiguous tooth numbering are rejected.
+
+## Event reports
+
+`GET /events/:eventId/reports/dental` and `GET /events/:eventId/reports/optometry` return aggregate counts for the selected private event. Administrators and operations managers can read both reports. Each volunteer needs read access to the requested specialty at that event. The endpoint returns the labels, counts and coverage needed for the screen, CSV download and printable report.
+
+The cohort contains distinct active fictional patients with a saved draft or finalized visit at the selected stand. An amendment replaces the record it supersedes. For repeated independent visits, the most recent explicitly recorded answer to each question wins. Enter procedure and glasses counts as cumulative amounts for the patient at that event. A missing answer and a recorded zero produce different coverage and export values.
+
+Age is calculated on the event start date. Sex comes from the fictional profile. ZIP, ethnicity, services, conditions, referral reasons and screening results come from recorded fields. Where a stand has no screening answer, an explicit Medical Clearance flag can fill the gap if the viewer also has access to that specialty. The report never applies clinical thresholds to measurements or interprets free text as a diagnosis. Text entered in the dedicated other-condition field contributes to its aggregate category without exposing its contents.
+
+Vision staffing counts and declared service value in USD are event-level entries maintained by a manager. They may be left blank. Reports and exports omit patient identifiers and visit-level detail.
 
 ## Integrity and recovery
 

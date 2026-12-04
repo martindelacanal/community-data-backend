@@ -7,6 +7,8 @@ const v = require('../services/clinicalValidation');
 const {createOpenEmrAdapter} = require('../services/clinicalOpenEmr');
 const {createFhirBundle} = require('../services/clinicalFhir');
 const clinicalTemplates = require('../services/clinicalTemplates');
+const {getVisionOperations, saveVisionOperations} = require('../services/clinicalVisionOperations');
+const {buildEventReport, eventReportRows} = require('../services/clinicalEventReport');
 const MANAGERS = ['admin','opsmanager'];
 const json = value => typeof value === 'string' ? JSON.parse(value) : value;
 const bool = value => value === true || value === 1;
@@ -46,16 +48,22 @@ function createClinicalSandboxRouter(options = {}) {
     if (!managerAccess && (!grant || (specialty && !grant.specialties.includes(specialty)) || (['write', 'draft'].includes(capability) && (!grant.can_write || !grant.specialties.length)) || (capability==='finalize' && !grant.can_finalize))) v.fail('FORBIDDEN',403);
     return {event,grant};
   }
-  async function patientFor(eventId,patientId,actor,connection=db) {
+  async function patientFor(eventId,patientId,actor,connection=db,lock=false) {
     await access(eventId,actor,null,'read',connection);
-    const [[patient]]=await connection.query('SELECT * FROM clinical_sandbox_patient WHERE id=? AND event_id=? AND is_synthetic=1 AND synthetic_code LIKE ?',[patientId,eventId,'CPTEST-%']);
+    const [[patient]]=await connection.query(`SELECT * FROM clinical_sandbox_patient WHERE id=? AND event_id=? AND is_synthetic=1 AND deleted_at IS NULL AND synthetic_code LIKE ?${lock?' FOR UPDATE':''}`,[patientId,eventId,'CPTEST-%']);
     if (!patient) v.fail('NOT_FOUND',404); return {...patient,date_of_birth:isoDate(patient.date_of_birth),is_synthetic:true};
   }
   async function recordFor(eventId,recordId,actor,capability='read',connection=db,lock=false) {
+    if (lock) {
+      const [[owner]] = await connection.query('SELECT patient_id FROM clinical_sandbox_record WHERE id=? AND event_id=?', [recordId,eventId]);
+      if (!owner) v.fail('NOT_FOUND',404);
+      await patientFor(eventId,owner.patient_id,actor,connection,true);
+    }
     const [[record]]=await connection.query(`SELECT * FROM clinical_sandbox_record WHERE id=? AND event_id=?${lock?' FOR UPDATE':''}`,[recordId,eventId]);
     if (!record) v.fail('NOT_FOUND',404);
     await access(eventId,actor,record.specialty,capability,connection);
-    await patientFor(eventId,record.patient_id,actor,connection); return record;
+    if (!lock) await patientFor(eventId,record.patient_id,actor,connection);
+    return record;
   }
   async function shapeRecord(record,connection=db) {
     const [attachments]=await connection.query('SELECT id,filename,mime_type,size_bytes,created_at FROM clinical_sandbox_attachment WHERE record_id=? ORDER BY created_at',[record.id]);
@@ -91,6 +99,18 @@ function createClinicalSandboxRouter(options = {}) {
   }));
   router.use((req,res,next)=>enabled()?next():next(new v.ClinicalError('CLINICAL_SANDBOX_DISABLED',503)));
   router.get('/templates',wrap(async(req,res)=>res.json(clinicalTemplates.catalog)));
+  router.put('/events/:eventId/reports/optometry/operations',wrap(async(req,res)=>{
+    const actor = req.clinicalActor;
+    const eventId = req.params.eventId;
+    manager(actor);
+    const operations = await transaction(async connection => {
+      await access(eventId, actor, 'optometry', 'read', connection, true);
+      const updated = await saveVisionOperations(connection, eventId, req.body);
+      await audit(actor, eventId, 'vision.operations.update', null, updated.revision, connection);
+      return updated;
+    });
+    res.json({operations});
+  }));
   router.get('/events',wrap(async(req,res)=>{
     const actor=req.clinicalActor;
     const [rows]=await db.query(`SELECT e.* FROM clinical_sandbox_event e WHERE e.mode='synthetic'${MANAGERS.includes(actor.role)?'':" AND EXISTS(SELECT 1 FROM clinical_sandbox_grant g WHERE g.event_id=e.id AND g.user_id=? AND g.revoked_at IS NULL)"} ORDER BY e.created_at DESC,e.id DESC LIMIT 100`,MANAGERS.includes(actor.role)?[]:[actor.id]);
@@ -136,11 +156,25 @@ function createClinicalSandboxRouter(options = {}) {
     const actor=req.clinicalActor;if(eventId)await access(eventId,actor);
     const params=[];let filter='';if(eventId){filter+=' AND p.event_id=?';params.push(eventId);}
     if(!MANAGERS.includes(actor.role)){filter+=' AND EXISTS(SELECT 1 FROM clinical_sandbox_grant g WHERE g.event_id=p.event_id AND g.user_id=? AND g.revoked_at IS NULL)';params.push(actor.id);}
-    const [rows]=await db.query(`SELECT p.*,e.name event_name FROM clinical_sandbox_patient p JOIN clinical_sandbox_event e ON e.id=p.event_id WHERE p.is_synthetic=1 AND e.mode='synthetic'${filter} ORDER BY p.id${eventId ? '' : ' LIMIT 300'}`,params);
+    const [rows]=await db.query(`SELECT p.*,e.name event_name FROM clinical_sandbox_patient p JOIN clinical_sandbox_event e ON e.id=p.event_id WHERE p.is_synthetic=1 AND p.deleted_at IS NULL AND e.mode='synthetic'${filter} ORDER BY p.id${eventId ? '' : ' LIMIT 300'}`,params);
     await audit(actor,eventId,'patients.read');res.json({patients:rows.map(x=>({...x,date_of_birth:isoDate(x.date_of_birth),is_synthetic:true}))});
   }
   router.get('/patients',wrap((req,res)=>patients(req,res)));
   router.get('/events/:eventId/patients',wrap((req,res)=>patients(req,res,req.params.eventId)));
+  router.get('/events/:eventId/reports/:specialty', wrap(async (req, res) => {
+    const {eventId, specialty} = req.params;
+    if (!['dental','optometry'].includes(specialty)) v.fail('NOT_FOUND',404);
+    const actor = req.clinicalActor;
+    const {event, grant} = await access(eventId, actor, specialty);
+    const includeClearance = MANAGERS.includes(actor.role) || grant?.specialties.includes('clearance') === true;
+    const rows = await eventReportRows(db, eventId, specialty, includeClearance);
+    const report = buildEventReport({...event, start_date:isoDate(event.start_date), end_date:isoDate(event.end_date)}, specialty, rows, includeClearance);
+    if (specialty === 'optometry') report.operations = await getVisionOperations(db, eventId);
+    await access(eventId, actor, specialty);
+    if (includeClearance) await access(eventId, actor, 'clearance');
+    await audit(actor,eventId,'report.' + specialty);
+    res.json(report);
+  }));
   router.post('/events/:eventId/patients',wrap(async(req,res)=>{
     const actor = req.clinicalActor;
     const { eventId } = req.params;
@@ -156,7 +190,7 @@ function createClinicalSandboxRouter(options = {}) {
       } catch (error) {
         if (error.code !== 'ER_DUP_ENTRY') throw error;
         if (req.body.manual_id) v.fail('PATIENT_ID_IN_USE', 409);
-        const [[previous]] = await c.query('SELECT * FROM clinical_sandbox_patient WHERE event_id=? AND synthetic_code=? AND is_synthetic=1 FOR UPDATE', [eventId, synthetic_code]);
+        const [[previous]] = await c.query('SELECT * FROM clinical_sandbox_patient WHERE event_id=? AND synthetic_code=? AND is_synthetic=1 AND deleted_at IS NULL FOR UPDATE', [eventId, synthetic_code]);
         if (!previous || previous.display_name !== display_name || isoDate(previous.date_of_birth) !== date_of_birth || previous.sex !== sex) v.fail('IDEMPOTENCY_CONFLICT', 409);
         return { status: 200, patient: { ...previous, date_of_birth, is_synthetic: true } };
       }
@@ -165,18 +199,37 @@ function createClinicalSandboxRouter(options = {}) {
     });
     res.status(result.status).json({ patient: result.patient });
   }));
+  router.delete('/events/:eventId/patients/:patientId',wrap(async(req,res)=>{
+    const actor = req.clinicalActor;
+    const {eventId,patientId} = req.params;
+    manager(actor);
+    await transaction(async c => {
+      await access(eventId,actor,null,'read',c);
+      const [[patient]] = await c.query("SELECT id,synthetic_code,deleted_at FROM clinical_sandbox_patient WHERE id=? AND event_id=? AND is_synthetic=1 AND synthetic_code LIKE 'CPTEST-%' FOR UPDATE", [patientId,eventId]);
+      if (!patient) v.fail('NOT_FOUND',404);
+      if (req.body?.confirmed !== true || req.body?.synthetic_code !== patient.synthetic_code || req.body?.confirmation_suffix !== patient.synthetic_code.slice(-4)) v.fail('PATIENT_DELETE_CONFIRMATION_REQUIRED',400);
+      if (patient.deleted_at) return;
+      // A native finalization can outlive a timeout. Its owner must resolve it before hiding the chart.
+      const [[pending]] = await c.query("SELECT id FROM clinical_sandbox_record WHERE patient_id=? AND event_id=? AND status='draft' AND finalize_key IS NOT NULL LIMIT 1 FOR UPDATE", [patientId,eventId]);
+      if (pending) v.fail('PATIENT_FINALIZATION_PENDING',409);
+      await c.query('UPDATE clinical_sandbox_patient SET deleted_at=CURRENT_TIMESTAMP(3),deleted_by=? WHERE id=? AND event_id=?', [actor.id,patientId,eventId]);
+      await c.query("INSERT INTO clinical_sandbox_audit(actor_user_id,event_id,patient_id,action) VALUES(?,?,?,'patient.delete')", [actor.id,eventId,patientId]);
+    });
+    res.sendStatus(204);
+  }));
   async function history(req,res,eventId,patientId,download=false){
     const actor=req.clinicalActor;const patient=await patientFor(eventId,patientId,actor);const {grant}=await access(eventId,actor);
     const [rows]=await db.query('SELECT * FROM clinical_sandbox_record WHERE event_id=? AND patient_id=? ORDER BY created_at DESC,id DESC',[eventId,patientId]);
     const allowed=MANAGERS.includes(actor.role)?rows:rows.filter(r=>grant.specialties.includes(r.specialty));
     const records=[];for(const r of allowed)records.push(await shapeRecord(r));
+    await patientFor(eventId,patientId,actor);
     await audit(actor,eventId,download?'history.download':'history.read');
     if(download){res.set('Content-Disposition','attachment; filename="synthetic-clinical-history.json"');return res.json({schema_version:1,mode:'synthetic',exported_at:new Date().toISOString(),patient,units:{systolic_mm_hg:'mm[Hg]',diastolic_mm_hg:'mm[Hg]',pulse_bpm:'/min',respiratory_rate_per_min:'/min',temperature_celsius:'Cel',oxygen_saturation_pct:'%',weight_kg:'kg',height_cm:'cm',glucose_mg_dl:'mg/dL'},records});}
     res.json({records});
   }
-  router.get('/patients/:patientId/records',wrap(async(req,res)=>{const [[p]]=await db.query('SELECT event_id FROM clinical_sandbox_patient WHERE id=? AND is_synthetic=1',[req.params.patientId]);if(!p)v.fail('NOT_FOUND',404);return history(req,res,p.event_id,req.params.patientId);}));
+  router.get('/patients/:patientId/records',wrap(async(req,res)=>{const [[p]]=await db.query('SELECT event_id FROM clinical_sandbox_patient WHERE id=? AND is_synthetic=1 AND deleted_at IS NULL',[req.params.patientId]);if(!p)v.fail('NOT_FOUND',404);return history(req,res,p.event_id,req.params.patientId);}));
   router.get('/events/:eventId/patients/:patientId/records',wrap((req,res)=>history(req,res,req.params.eventId,req.params.patientId)));
-  router.get(['/patients/:patientId/records/export','/patients/:patientId/export'],wrap(async(req,res)=>{const [[p]]=await db.query('SELECT event_id FROM clinical_sandbox_patient WHERE id=? AND is_synthetic=1',[req.params.patientId]);if(!p)v.fail('NOT_FOUND',404);return history(req,res,p.event_id,req.params.patientId,true);}));
+  router.get(['/patients/:patientId/records/export','/patients/:patientId/export'],wrap(async(req,res)=>{const [[p]]=await db.query('SELECT event_id FROM clinical_sandbox_patient WHERE id=? AND is_synthetic=1 AND deleted_at IS NULL',[req.params.patientId]);if(!p)v.fail('NOT_FOUND',404);return history(req,res,p.event_id,req.params.patientId,true);}));
   router.get(['/events/:eventId/patients/:patientId/records/export','/events/:eventId/patients/:patientId/export'],wrap((req,res)=>history(req,res,req.params.eventId,req.params.patientId,true)));
   async function exportFhir(req,res,eventId,patientId){
     const actor=req.clinicalActor,patient=await patientFor(eventId,patientId,actor),{grant}=await access(eventId,actor);
@@ -218,7 +271,7 @@ function createClinicalSandboxRouter(options = {}) {
       // Recheck account and grants after potentially slow attachment retrieval.
       const [[currentActor]]=await db.query("SELECT u.id,r.name role FROM user u JOIN role r ON r.id=u.role_id WHERE u.id=? AND u.enabled='Y' AND u.deleted='N'",[actor.id]);
       if(!currentActor||![...MANAGERS,'eventvolunteer'].includes(currentActor.role))v.fail('FORBIDDEN',403);
-      await access(eventId,currentActor);
+      await patientFor(eventId,patientId,currentActor);
       for(const specialty of new Set(records.map(r=>r.specialty)))await access(eventId,currentActor,specialty);
       await audit(actor,eventId,'history.fhir.export');
       res.set('Content-Type','application/fhir+json');
@@ -226,7 +279,7 @@ function createClinicalSandboxRouter(options = {}) {
       res.send(JSON.stringify(bundle));
     }finally{fhirExportsInFlight--;}
   }
-  router.get('/patients/:patientId/export/fhir',wrap(async(req,res)=>{const [[p]]=await db.query('SELECT event_id FROM clinical_sandbox_patient WHERE id=? AND is_synthetic=1',[req.params.patientId]);if(!p)v.fail('NOT_FOUND',404);return exportFhir(req,res,p.event_id,req.params.patientId);}));
+  router.get('/patients/:patientId/export/fhir',wrap(async(req,res)=>{const [[p]]=await db.query('SELECT event_id FROM clinical_sandbox_patient WHERE id=? AND is_synthetic=1 AND deleted_at IS NULL',[req.params.patientId]);if(!p)v.fail('NOT_FOUND',404);return exportFhir(req,res,p.event_id,req.params.patientId);}));
   router.get('/events/:eventId/patients/:patientId/export/fhir',wrap((req,res)=>exportFhir(req,res,req.params.eventId,req.params.patientId)));
   async function createRecord(req,res,parent=null){
     const actor=req.clinicalActor,body=req.body;v.synthetic(body);const eventId=req.params.eventId;
@@ -239,6 +292,7 @@ function createClinicalSandboxRouter(options = {}) {
     const result=await transaction(async c=>{
       // Serialize creation per synthetic event so simultaneous retries cannot race on a missing idempotency row.
       await c.query('SELECT id FROM clinical_sandbox_event WHERE id=? FOR UPDATE',[eventId]);
+      await patientFor(eventId,patientId,actor,c,true);
       const [[existing]]=await c.query('SELECT * FROM clinical_sandbox_record WHERE event_id=? AND recorded_by=? AND idempotency_key=? FOR UPDATE',[eventId,actor.id,key]);
       if(existing){if(existing.request_hash!==requestHash)v.fail('IDEMPOTENCY_CONFLICT',409);return shapeRecord(existing,c);}
       const id=crypto.randomUUID();await c.query('INSERT INTO clinical_sandbox_record(id,event_id,patient_id,specialty,data,recorded_by,supersedes_record_id,amendment_reason,idempotency_key,request_hash) VALUES(?,?,?,?,?,?,?,?,?,?)',[id,eventId,patientId,specialty,JSON.stringify(data),actor.id,parent?.id||null,reason,key,requestHash]);
@@ -307,16 +361,24 @@ function createClinicalSandboxRouter(options = {}) {
     let scannerHealthy=false;try{scannerHealthy=(await adapter.status()).attachments?.scanner?.healthy===true;}catch{}
     if(!scannerHealthy)v.fail('ATTACHMENT_SCANNER_UNAVAILABLE',503);
     const file=await v.validateAttachment(req.file,{pdfScannerAvailable:scannerHealthy});
-    await access(r.event_id,actor,r.specialty,'write');
-    const [[existing]]=await db.query('SELECT id,filename,mime_type,size_bytes FROM clinical_sandbox_attachment WHERE record_id=? AND sha256=?',[r.id,file.sha256]);if(existing)return res.json({attachment:existing});
-    const saved=await adapter.upload(r.openemr_record_uuid,{is_test:true,idempotency_key:`attach_${r.id}_${file.sha256}`,filename:file.filename,mime_type:file.mime_type,content_base64:file.buffer.toString('base64')},actor);
-    const uuid=saved.attachment_uuid||saved.document_uuid;if(!uuid)v.fail('OPENEMR_UNAVAILABLE',503);
-    const id=crypto.randomUUID();await transaction(async c=>{await c.query('INSERT INTO clinical_sandbox_attachment(id,record_id,openemr_attachment_uuid,filename,mime_type,size_bytes,sha256,uploaded_by) VALUES(?,?,?,?,?,?,?,?)',[id,r.id,uuid,file.filename,file.mime_type,file.size_bytes,file.sha256,actor.id]);await audit(actor,r.event_id,'attachment.create',r.id,r.revision,c);});res.status(201).json({attachment:{id,filename:file.filename,mime_type:file.mime_type,size_bytes:file.size_bytes}});
+    const result = await transaction(async c => {
+      await recordFor(r.event_id,r.id,actor,'write',c,true);
+      const [[existing]]=await c.query('SELECT id,filename,mime_type,size_bytes FROM clinical_sandbox_attachment WHERE record_id=? AND sha256=?',[r.id,file.sha256]);
+      if(existing)return {status:200,attachment:existing};
+      const saved=await adapter.upload(r.openemr_record_uuid,{is_test:true,idempotency_key:`attach_${r.id}_${file.sha256}`,filename:file.filename,mime_type:file.mime_type,content_base64:file.buffer.toString('base64')},actor);
+      const uuid=saved.attachment_uuid||saved.document_uuid;if(!uuid)v.fail('OPENEMR_UNAVAILABLE',503);
+      const id=crypto.randomUUID();
+      await c.query('INSERT INTO clinical_sandbox_attachment(id,record_id,openemr_attachment_uuid,filename,mime_type,size_bytes,sha256,uploaded_by) VALUES(?,?,?,?,?,?,?,?)',[id,r.id,uuid,file.filename,file.mime_type,file.size_bytes,file.sha256,actor.id]);
+      await audit(actor,r.event_id,'attachment.create',r.id,r.revision,c);
+      return {status:201,attachment:{id,filename:file.filename,mime_type:file.mime_type,size_bytes:file.size_bytes}};
+    });
+    res.status(result.status).json({attachment:result.attachment});
   }));
   router.get('/events/:eventId/records/:recordId/attachments/:attachmentId/download',wrap(async(req,res)=>{
     const actor=req.clinicalActor,r=await recordFor(req.params.eventId,req.params.recordId,actor);
     const [[a]]=await db.query('SELECT * FROM clinical_sandbox_attachment WHERE id=? AND record_id=?',[req.params.attachmentId,r.id]);if(!a)v.fail('NOT_FOUND',404);
     const buffer=await adapter.download(r.openemr_record_uuid,a.openemr_attachment_uuid,actor);if(v.hash(buffer)!==a.sha256)v.fail('ATTACHMENT_INTEGRITY_ERROR',502);
+    await recordFor(r.event_id,r.id,actor);
     await audit(actor,r.event_id,'attachment.download',r.id,r.revision);res.set('Content-Type',a.mime_type);res.set('Content-Disposition',`attachment; filename="${a.filename}"`);res.send(buffer);
   }));
   router.post('/events/:eventId/feedback',wrap(async(req,res)=>{

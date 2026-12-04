@@ -13,7 +13,9 @@ const { catalog, fields } = require('../services/clinicalTemplates');
 function fullData(template) {
   const templateFields = Object.fromEntries(fields(template).map((field, index) => {
     let value;
-    if (field.type === 'number') value = Math.max(field.min ?? -1000000, Math.min(field.max ?? 1000000, index % 2 ? 0 : 1.25));
+    if (field.format === 'zip5') value = '97201';
+    else if (field.integer) value = 3;
+    else if (field.type === 'number') value = Math.max(field.min ?? -1000000, Math.min(field.max ?? 1000000, index % 2 ? 0 : 1.25));
     else if (field.type === 'select') value = field.options[index % field.options.length].value;
     else if (field.type === 'date') value = '2026-10-06';
     else if (field.type === 'datetime') value = '2026-10-06T15:30:00.000Z';
@@ -134,9 +136,9 @@ test('clinical templates v2: authenticated catalog, development DB roundtrips, i
       records[template.specialty] = created;
       const empty = { template_version: 2, template_id: template.id, template_fields: {} };
       const incomplete = expect(await call(createPath, clinician, 'POST', draft(template.specialty, empty)), 201).record;
-      expect(await call(recordPath(incomplete) + '/finalize', clinician, 'POST', { revision: incomplete.revision, synthetic_confirmed: true, idempotency_key: `incomplete_${suffix}_${template.specialty}` }), 400, 'CLINICAL_TEMPLATE_REVIEW_REQUIRED');
+      expect(await call(recordPath(incomplete) + '/finalize', clinician, 'POST', { revision: incomplete.revision, synthetic_confirmed: true, idempotency_key: `incomplete_${suffix}_${template.specialty}` }), 200);
     }
-    assert.equal(nativePatientCalls, 0, 'Missing required narratives must fail before native work');
+    assert.equal(nativePatientCalls, catalog.templates.length, 'Each reviewed blank form can reach the native bridge');
     const legacyData = { assessment: 'Fictional original v1 assessment', plan: 'Fictional original v1 plan' };
     const legacy = expect(await call(createPath, clinician, 'POST', draft('general', legacyData)), 201).record;
     expect(await call(recordPath(records.general), clinician, 'PATCH', { revision: 1, data: legacyData, synthetic_confirmed: true }), 409, 'CLINICAL_TEMPLATE_MISMATCH');

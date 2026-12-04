@@ -10,6 +10,8 @@ const bySpecialty = Object.fromEntries(templates.catalog.templates.map(template 
 const timestamp = '2026-10-06T15:30:00.000Z';
 const patient = { id: 411, event_id: 412, is_synthetic: 1, synthetic_code: 'CPTEST-template-unit', display_name: 'Fictional Template Patient', date_of_birth: '1990-01-01', sex: 'Unknown' };
 function valueFor(field, index) {
+  if (field.format === 'zip5') return '97201';
+  if (field.integer) return 3;
   if (field.type === 'number') return Math.max(field.min ?? -1000000, Math.min(field.max ?? 1000000, index % 2 ? 0 : 1.25));
   if (field.type === 'select') return field.options[index % field.options.length].value;
   if (field.type === 'date') return '2026-10-06';
@@ -46,10 +48,10 @@ function dataAtBytes(template, bytes) {
   throw new Error('Catalog has insufficient text capacity for the byte-boundary fixture');
 }
 
-test('all 524 catalog fields retain their typed values through validation and JSON storage', () => {
+test('all 600 catalog fields retain their typed values through validation and JSON storage', () => {
   assert.equal(templates.catalog.schema_version, 2);
   assert.equal(templates.catalog.templates.length, 4);
-  assert.equal(templates.catalog.templates.reduce((sum, template) => sum + templates.fields(template).length, 0), 524);
+  assert.equal(templates.catalog.templates.reduce((sum, template) => sum + templates.fields(template).length, 0), 600);
   for (const template of templates.catalog.templates) {
     const input = fullData(template);
     const validated = clinicalData(template.specialty, input);
@@ -109,12 +111,9 @@ test('blank, unknown and explicitly unassessed answers stay distinct without nor
   assert.deepEqual(clinicalData('general', dataWith('general')).template_fields, {});
   for (const template of templates.catalog.templates) {
     const data = dataWith(template.specialty);
-    assert.equal(templates.readyToFinalize(template.specialty, data), false);
-    for (const key of template.required_to_finalize) data.template_fields[key] = 'Fictional reviewed narrative';
+    assert.deepEqual(template.required_to_finalize, []);
     assert.equal(templates.readyToFinalize(template.specialty, data), true);
-    for (const key of template.required_to_finalize) {
-      assert.equal(templates.readyToFinalize(template.specialty, { ...data, template_fields: { ...data.template_fields, [key]: '   ' } }), false, `${template.id}:${key}`);
-    }
+    assert.equal(templates.readyToFinalize(template.specialty, {}), true);
   }
 });
 

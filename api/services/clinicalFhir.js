@@ -13,6 +13,8 @@ const NS = '1f28dbca-c8bc-5bab-a03b-9b34952c3430';
 const LOINC = 'http://loinc.org';
 const UCUM = 'http://unitsofmeasure.org';
 const LABELS = {
+  ...Object.fromEntries(templates.screeningFields.map(field => [field.key, field.en])),
+  yes:'Yes', no:'No', unknown:'Unknown',
   general:'General assessment', dental:'Dental assessment', optometry:'Optometry assessment', clearance:'Clinical clearance assessment',
   complaint:'Reason for consultation', findings:'Findings', assessment:'Assessment (free text)', plan:'Plan (free text)',
   referral:'Referral (free text)', follow_up_date:'Planned follow-up date', medications:'Medication notes', allergies:'Allergy notes', not_assessed:'Reported as not assessed',
@@ -53,6 +55,7 @@ function fields(specialty) {
     items.push(field('pupillary_distance_mm','decimal'),field('acuity_context','choice',{answerOption:['distance','near','both'].map(k=>({valueCoding:coding(k)}))}));
   }
   if(specialty==='clearance')items.push(field('decision','choice',{answerOption:['cleared','not_cleared','deferred'].map(k=>({valueCoding:coding(k)}))}),field('restrictions'),field('reason'));
+  if(specialty==='clearance')for(const item of templates.screeningFields)items.push(field(item.key,'choice',{answerOption:item.options.map(option=>({valueCoding:coding(option.value)}))}));
   // Nested eye linkIds must be globally unique, while their labels use the source key.
   for(const item of items)if(item.item)for(const child of item.item)child.text=LABELS[child.linkId.split('.').at(-1)];
   return items;

@@ -26,7 +26,7 @@ function clinicalData(specialty, input) {
   if (!SPECIALTIES.includes(specialty)) fail('INVALID_SPECIALTY');
   if (input && Object.hasOwn(input, 'template_version')) return templateData(specialty, input);
   const common = ['complaint','findings','assessment','plan','referral','follow_up_date','medications','allergies','not_assessed'];
-  const extra = {general:['vitals'],dental:['tooth_notation','teeth','pain_score'],optometry:['right_eye','left_eye','pupillary_distance_mm','acuity_context'],clearance:['vitals','decision','restrictions','reason']}[specialty];
+  const extra = {general:['vitals'],dental:['tooth_notation','teeth','pain_score'],optometry:['right_eye','left_eye','pupillary_distance_mm','acuity_context'],clearance:['vitals','decision','restrictions','reason',...templates.screeningFields.map(field => field.key)]}[specialty];
   keys(input, [...common, ...extra]);
   const output = {};
   for (const key of common.filter(k => !['follow_up_date','not_assessed'].includes(k))) if (key in input) output[key] = text(input[key]);
@@ -57,6 +57,7 @@ function clinicalData(specialty, input) {
     if ('acuity_context' in input) output.acuity_context = choice(input.acuity_context,['distance','near','both']);
   }
   if (specialty === 'clearance') {
+    for (const field of templates.screeningFields) if (field.key in input) output[field.key] = choice(input[field.key], field.options.map(option => option.value));
     if ('decision' in input) output.decision = choice(input.decision,['cleared','not_cleared','deferred']);
     for (const key of ['restrictions','reason']) if (key in input) output[key] = text(input[key],2000);
   }
@@ -71,7 +72,11 @@ function templateData(specialty, input) {
   const answers={};
   for(const [key,value] of Object.entries(input.template_fields)){
     const field=known.get(key);
-    if(field.type==='number') answers[key]=number(value,field.min??-1000000,field.max??1000000);
+    if(field.type==='number') answers[key]=number(value,field.min??-1000000,field.max??1000000,field.integer===true);
+    else if(field.format==='zip5'){
+      if(value!=null && value!=='' && (typeof value!=='string'||!/^\d{5}$/.test(value))) fail();
+      answers[key]=value || null;
+    }
     else if(field.type==='select')answers[key]=choice(value,field.options.map(option=>option.value));
     else if(field.type==='date'){if(typeof value==='string'&&value.startsWith('0000-'))fail();answers[key]=date(value);}
     else if(field.type==='datetime'){

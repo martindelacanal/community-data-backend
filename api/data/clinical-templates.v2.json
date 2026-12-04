@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "revision": "2026-10-06",
+  "revision": "2026-12-04",
   "description": "Source-based documentation adaptations for fictitious-patient testing; not certified or clinically validated instruments.",
   "templates": [
     {
@@ -3911,10 +3911,7 @@
           ]
         }
       ],
-      "required_to_finalize": [
-        "soap_assessment",
-        "soap_plan"
-      ]
+      "required_to_finalize": []
     },
     {
       "id": "federal-dental-v2",
@@ -3922,8 +3919,8 @@
       "specialty": "dental",
       "en": "Dental history and examination (IHS / SF603 / OpenEMR SOAP)",
       "es": "Historia y examen odontológico (IHS / SF603 / SOAP de OpenEMR)",
-      "description_en": "Documentation adapted from public federal forms and the OpenEMR SOAP form. Complete only what was asked or assessed. Blank means not recorded; no answers or normal findings are preselected. For fictional-patient testing only. It is not a validated diagnostic instrument or a treatment consent.",
-      "description_es": "Registro adaptado de formularios federales públicos y del formulario SOAP de OpenEMR. Complete solo lo preguntado o evaluado. En blanco significa no registrado; no se preseleccionan respuestas ni hallazgos normales. Solo para pruebas con pacientes ficticios. No es un instrumento diagnóstico validado ni un consentimiento de tratamiento.",
+      "description_en": "Documentation adapted from public federal forms and the OpenEMR SOAP form. Complete only what was asked or assessed. Blank means not recorded; no answers or normal findings are preselected. For fictional-patient testing only. It is not a validated diagnostic instrument or a treatment consent. Additional optional fields follow the Banning dental clinic report.",
+      "description_es": "Registro adaptado de formularios federales públicos y del formulario SOAP de OpenEMR. Complete solo lo preguntado o evaluado. En blanco significa no registrado; no se preseleccionan respuestas ni hallazgos normales. Solo para pruebas con pacientes ficticios. No es un instrumento diagnóstico validado ni un consentimiento de tratamiento. Los campos adicionales opcionales se basan en el informe de la clínica dental de Banning.",
       "sources": [
         {
           "title": "IHS-42-1 Dental Patient Medical History (rev. 4/2021), both pages",
@@ -6370,12 +6367,458 @@
               "source": "https://github.com/openemr/openemr/blob/a43edad9ea6d969fcbcc1df7d8ccc50ad34fd872/interface/forms/soap/templates/soap_form.twig"
             }
           ]
+        },
+        {
+          "id": "report_demographics",
+          "en": "Event report · demographics",
+          "es": "Reporte del evento · datos demográficos",
+          "optional": true,
+          "fields": [
+            {
+              "key": "report_zip",
+              "en": "Fictional ZIP code",
+              "es": "Código ZIP ficticio",
+              "type": "select",
+              "options": [
+                {
+                  "value": "92220",
+                  "en": "92220",
+                  "es": "92220"
+                },
+                {
+                  "value": "92223",
+                  "en": "92223",
+                  "es": "92223"
+                },
+                {
+                  "value": "92230",
+                  "en": "92230",
+                  "es": "92230"
+                },
+                {
+                  "value": "92320",
+                  "en": "92320",
+                  "es": "92320"
+                },
+                {
+                  "value": "92404",
+                  "en": "92404",
+                  "es": "92404"
+                },
+                {
+                  "value": "92507",
+                  "en": "92507",
+                  "es": "92507"
+                },
+                {
+                  "value": "92544",
+                  "en": "92544",
+                  "es": "92544"
+                },
+                {
+                  "value": "92543",
+                  "en": "92543",
+                  "es": "92543"
+                },
+                {
+                  "value": "92545",
+                  "en": "92545",
+                  "es": "92545"
+                },
+                {
+                  "value": "92551",
+                  "en": "92551",
+                  "es": "92551"
+                },
+                {
+                  "value": "92553",
+                  "en": "92553",
+                  "es": "92553"
+                },
+                {
+                  "value": "92555",
+                  "en": "92555",
+                  "es": "92555"
+                },
+                {
+                  "value": "92557",
+                  "en": "92557",
+                  "es": "92557"
+                },
+                {
+                  "value": "92567",
+                  "en": "92567",
+                  "es": "92567"
+                },
+                {
+                  "value": "92570",
+                  "en": "92570",
+                  "es": "92570"
+                },
+                {
+                  "value": "92583",
+                  "en": "92583",
+                  "es": "92583"
+                },
+                {
+                  "value": "other",
+                  "en": "Other (specify below)",
+                  "es": "Otro (especificar abajo)"
+                }
+              ],
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request"
+            },
+            {
+              "key": "report_zip_other",
+              "en": "Other fictional ZIP (5 digits)",
+              "es": "Otro ZIP ficticio (5 dígitos)",
+              "maxLength": 5,
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request",
+              "format": "zip5"
+            },
+            {
+              "key": "report_ethnicity",
+              "en": "Self-reported ethnicity (report categories)",
+              "es": "Etnia declarada (categorías del informe)",
+              "type": "select",
+              "options": [
+                {
+                  "value": "hispanic",
+                  "en": "Hispanic",
+                  "es": "Hispana"
+                },
+                {
+                  "value": "black",
+                  "en": "Black or African American",
+                  "es": "Negra o afroamericana"
+                },
+                {
+                  "value": "white",
+                  "en": "White",
+                  "es": "Blanca"
+                },
+                {
+                  "value": "other",
+                  "en": "Other",
+                  "es": "Otra"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocida"
+                }
+              ],
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request"
+            }
+          ]
+        },
+        {
+          "id": "report_screening",
+          "en": "Event report · screening results",
+          "es": "Reporte del evento · resultados del control",
+          "optional": true,
+          "fields": [
+            {
+              "key": "screen_abnormal_bp",
+              "en": "Blood pressure flagged as abnormal",
+              "es": "Presión arterial marcada como anormal",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request"
+            },
+            {
+              "key": "screen_abnormal_glucose",
+              "en": "Blood glucose flagged as abnormal",
+              "es": "Glucosa en sangre marcada como anormal",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request"
+            },
+            {
+              "key": "screen_abnormal_pulse",
+              "en": "Pulse flagged as abnormal",
+              "es": "Pulso marcado como anormal",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request"
+            },
+            {
+              "key": "screen_abnormal_spo2",
+              "en": "Oxygen saturation flagged as abnormal",
+              "es": "Saturación de oxígeno marcada como anormal",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request"
+            }
+          ]
+        },
+        {
+          "id": "report_conditions",
+          "en": "Event report · conditions",
+          "es": "Reporte del evento · afecciones",
+          "optional": true,
+          "fields": [
+            {
+              "key": "condition_glaucoma",
+              "en": "Glaucoma reported or identified",
+              "es": "Presencia de glaucoma informada o identificada",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request"
+            },
+            {
+              "key": "condition_cataracts",
+              "en": "Cataracts reported or identified",
+              "es": "Presencia de cataratas informada o identificada",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request"
+            },
+            {
+              "key": "condition_other",
+              "en": "Any other documented condition reported or identified",
+              "es": "Otra afección documentada informada o identificada",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request"
+            },
+            {
+              "key": "condition_other_detail",
+              "en": "Other documented condition (fictional detail)",
+              "es": "Otra afección documentada (detalle ficticio)",
+              "type": "textarea",
+              "maxLength": 500,
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request"
+            }
+          ]
+        },
+        {
+          "id": "report_services",
+          "en": "Event report · services",
+          "es": "Reporte del evento · servicios",
+          "optional": true,
+          "fields": [
+            {
+              "key": "dental_preventive_cleaning",
+              "en": "Received preventive cleaning",
+              "es": "Recibió limpieza preventiva",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request"
+            },
+            {
+              "key": "dental_general_treatment",
+              "en": "Received general dental treatment",
+              "es": "Recibió tratamiento dental general",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request"
+            },
+            {
+              "key": "dental_not_treated",
+              "en": "Did not receive on-site treatment (declined or referred)",
+              "es": "Sin tratamiento en el lugar (rechazó o fue derivado)",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request"
+            },
+            {
+              "key": "dental_extractions_count",
+              "en": "Extraction procedures completed for this patient during the event",
+              "es": "Extracciones realizadas a esta persona durante el evento",
+              "type": "number",
+              "min": 0,
+              "max": 999,
+              "step": 1,
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request",
+              "integer": true
+            },
+            {
+              "key": "dental_fillings_count",
+              "en": "Filling procedures completed for this patient during the event",
+              "es": "Obturaciones realizadas a esta persona durante el evento",
+              "type": "number",
+              "min": 0,
+              "max": 999,
+              "step": 1,
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request",
+              "integer": true
+            },
+            {
+              "key": "dental_xrays_count",
+              "en": "Dental X-rays taken for this patient during the event",
+              "es": "Radiografías dentales tomadas a esta persona durante el evento",
+              "type": "number",
+              "min": 0,
+              "max": 999,
+              "step": 1,
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request",
+              "integer": true
+            }
+          ]
         }
       ],
-      "required_to_finalize": [
-        "soap_assessment",
-        "soap_plan"
-      ],
+      "required_to_finalize": [],
       "tooth_chart": true,
       "metadata": {
         "clinical_validation_claim": false,
@@ -6421,8 +6864,8 @@
       "specialty": "optometry",
       "en": "Eye care (adapted from OpenEMR Eye Exam)",
       "es": "Atención visual (adaptada de Eye Exam de OpenEMR)",
-      "description_en": "Source-based subset of OpenEMR 8.4.1 Eye Exam for fictitious-patient testing. OD means right eye and OS means left eye. Refraction and acuity retain their examination context. Optional examination sections remain blank unless performed. One current spectacle pair and one impression/plan are represented. This adaptation has not been clinically validated and does not reproduce every native module workflow.",
-      "description_es": "Subconjunto basado en Eye Exam de OpenEMR 8.4.1 para pruebas con pacientes ficticios. OD significa ojo derecho y OS ojo izquierdo. La refracción y la agudeza conservan su contexto de medición. Las secciones opcionales quedan vacías si no se realizan. Se representa un par de anteojos actuales y una impresión/plan. Esta adaptación no tiene validación clínica ni reproduce todos los flujos del módulo original.",
+      "description_en": "Source-based subset of OpenEMR 8.4.1 Eye Exam for fictitious-patient testing. OD means right eye and OS means left eye. Refraction and acuity retain their examination context. Optional examination sections remain blank unless performed. One current spectacle pair and one impression/plan are represented. This adaptation has not been clinically validated and does not reproduce every native module workflow. The Community Vision Clinic lab slip and event report supply additional optional fields. The printed slip describes a one-year term from the exam. Signatures are recorded as fictional slip markings.",
+      "description_es": "Subconjunto basado en Eye Exam de OpenEMR 8.4.1 para pruebas con pacientes ficticios. OD significa ojo derecho y OS ojo izquierdo. La refracción y la agudeza conservan su contexto de medición. Las secciones opcionales quedan vacías si no se realizan. Se representa un par de anteojos actuales y una impresión/plan. Esta adaptación no tiene validación clínica ni reproduce todos los flujos del módulo original. La planilla de Community Vision Clinic y el informe del evento aportan campos opcionales. La planilla impresa indica un año desde el examen. Las firmas se registran como marcas ficticias en esa planilla.",
       "sources": [
         {
           "title": "OpenEMR 8.4.1 Eye Exam labels and examination contexts",
@@ -7952,12 +8395,1121 @@
               "source": "form_eye_mag_impplan.plan"
             }
           ]
+        },
+        {
+          "id": "report_demographics",
+          "en": "Event report · demographics",
+          "es": "Reporte del evento · datos demográficos",
+          "optional": true,
+          "fields": [
+            {
+              "key": "report_zip",
+              "en": "Fictional ZIP code",
+              "es": "Código ZIP ficticio",
+              "type": "select",
+              "options": [
+                {
+                  "value": "92220",
+                  "en": "92220",
+                  "es": "92220"
+                },
+                {
+                  "value": "92223",
+                  "en": "92223",
+                  "es": "92223"
+                },
+                {
+                  "value": "92230",
+                  "en": "92230",
+                  "es": "92230"
+                },
+                {
+                  "value": "92320",
+                  "en": "92320",
+                  "es": "92320"
+                },
+                {
+                  "value": "92404",
+                  "en": "92404",
+                  "es": "92404"
+                },
+                {
+                  "value": "92507",
+                  "en": "92507",
+                  "es": "92507"
+                },
+                {
+                  "value": "92544",
+                  "en": "92544",
+                  "es": "92544"
+                },
+                {
+                  "value": "92543",
+                  "en": "92543",
+                  "es": "92543"
+                },
+                {
+                  "value": "92545",
+                  "en": "92545",
+                  "es": "92545"
+                },
+                {
+                  "value": "92551",
+                  "en": "92551",
+                  "es": "92551"
+                },
+                {
+                  "value": "92553",
+                  "en": "92553",
+                  "es": "92553"
+                },
+                {
+                  "value": "92555",
+                  "en": "92555",
+                  "es": "92555"
+                },
+                {
+                  "value": "92557",
+                  "en": "92557",
+                  "es": "92557"
+                },
+                {
+                  "value": "92567",
+                  "en": "92567",
+                  "es": "92567"
+                },
+                {
+                  "value": "92570",
+                  "en": "92570",
+                  "es": "92570"
+                },
+                {
+                  "value": "92583",
+                  "en": "92583",
+                  "es": "92583"
+                },
+                {
+                  "value": "other",
+                  "en": "Other (specify below)",
+                  "es": "Otro (especificar abajo)"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            },
+            {
+              "key": "report_zip_other",
+              "en": "Other fictional ZIP (5 digits)",
+              "es": "Otro ZIP ficticio (5 dígitos)",
+              "maxLength": 5,
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request",
+              "format": "zip5"
+            },
+            {
+              "key": "report_ethnicity",
+              "en": "Self-reported ethnicity (report categories)",
+              "es": "Etnia declarada (categorías del informe)",
+              "type": "select",
+              "options": [
+                {
+                  "value": "hispanic",
+                  "en": "Hispanic",
+                  "es": "Hispana"
+                },
+                {
+                  "value": "black",
+                  "en": "Black or African American",
+                  "es": "Negra o afroamericana"
+                },
+                {
+                  "value": "white",
+                  "en": "White",
+                  "es": "Blanca"
+                },
+                {
+                  "value": "other",
+                  "en": "Other",
+                  "es": "Otra"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocida"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            }
+          ]
+        },
+        {
+          "id": "report_screening",
+          "en": "Event report · screening results",
+          "es": "Reporte del evento · resultados del control",
+          "optional": true,
+          "fields": [
+            {
+              "key": "screen_abnormal_bp",
+              "en": "Blood pressure flagged as abnormal",
+              "es": "Presión arterial marcada como anormal",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            },
+            {
+              "key": "screen_abnormal_glucose",
+              "en": "Blood glucose flagged as abnormal",
+              "es": "Glucosa en sangre marcada como anormal",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            },
+            {
+              "key": "screen_abnormal_pulse",
+              "en": "Pulse flagged as abnormal",
+              "es": "Pulso marcado como anormal",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            },
+            {
+              "key": "screen_abnormal_spo2",
+              "en": "Oxygen saturation flagged as abnormal",
+              "es": "Saturación de oxígeno marcada como anormal",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            }
+          ]
+        },
+        {
+          "id": "report_conditions",
+          "en": "Event report · conditions",
+          "es": "Reporte del evento · afecciones",
+          "optional": true,
+          "fields": [
+            {
+              "key": "condition_diabetes",
+              "en": "Diabetes reported or identified",
+              "es": "Diabetes informada o identificada",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            },
+            {
+              "key": "condition_hypertension",
+              "en": "Hypertension reported or identified",
+              "es": "Hipertensión informada o identificada",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            },
+            {
+              "key": "condition_retinal",
+              "en": "Retinal disease reported or identified",
+              "es": "Patología de retina informada o identificada",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            },
+            {
+              "key": "condition_glaucoma",
+              "en": "Glaucoma reported or identified",
+              "es": "Presencia de glaucoma informada o identificada",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            },
+            {
+              "key": "condition_cataracts",
+              "en": "Cataracts reported or identified",
+              "es": "Presencia de cataratas informada o identificada",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            },
+            {
+              "key": "condition_other",
+              "en": "Any other documented condition reported or identified",
+              "es": "Otra afección documentada informada o identificada",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            },
+            {
+              "key": "condition_other_detail",
+              "en": "Other documented condition (fictional detail)",
+              "es": "Otra afección documentada (detalle ficticio)",
+              "type": "textarea",
+              "maxLength": 500,
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            }
+          ]
+        },
+        {
+          "id": "report_services",
+          "en": "Event report · services",
+          "es": "Reporte del evento · servicios",
+          "optional": true,
+          "fields": [
+            {
+              "key": "vision_exam_history",
+              "en": "Previous eye examination",
+              "es": "Examen de la vista anterior",
+              "type": "select",
+              "options": [
+                {
+                  "value": "never",
+                  "en": "Never had an exam",
+                  "es": "Nunca se hizo un examen"
+                },
+                {
+                  "value": "over_5",
+                  "en": "More than five years ago",
+                  "es": "Hace más de cinco años"
+                },
+                {
+                  "value": "within_5",
+                  "en": "Within the last five years",
+                  "es": "En los últimos cinco años"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            },
+            {
+              "key": "vision_referred",
+              "en": "Referred for continued care",
+              "es": "Derivación para continuar la atención",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            },
+            {
+              "key": "vision_referral_retinal",
+              "en": "Referred for retinal disease",
+              "es": "Derivación por patología retinal",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            },
+            {
+              "key": "vision_referral_diabetes",
+              "en": "Referred for diabetes",
+              "es": "Derivación por diabetes",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            },
+            {
+              "key": "vision_referral_cataracts",
+              "en": "Referred for cataracts",
+              "es": "Derivación por cataratas",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            },
+            {
+              "key": "vision_referral_glaucoma",
+              "en": "Referred for glaucoma",
+              "es": "Derivación por glaucoma",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            },
+            {
+              "key": "vision_pairs_single",
+              "en": "Single-vision pairs ordered for this patient during the event",
+              "es": "Pares monofocales pedidos para esta persona durante el evento",
+              "type": "number",
+              "min": 0,
+              "max": 999,
+              "step": 1,
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request",
+              "integer": true
+            },
+            {
+              "key": "vision_pairs_bifocal",
+              "en": "Bifocal pairs ordered for this patient during the event",
+              "es": "Pares bifocales pedidos para esta persona durante el evento",
+              "type": "number",
+              "min": 0,
+              "max": 999,
+              "step": 1,
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request",
+              "integer": true
+            },
+            {
+              "key": "vision_pairs_progressive",
+              "en": "Progressive pairs ordered for this patient during the event",
+              "es": "Pares progresivos pedidos para esta persona durante el evento",
+              "type": "number",
+              "min": 0,
+              "max": 999,
+              "step": 1,
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request",
+              "integer": true
+            }
+          ]
+        },
+        {
+          "id": "rx_visit",
+          "en": "Eyeglass prescription · visit and provider",
+          "es": "Receta de anteojos · visita y profesional",
+          "optional": true,
+          "fields": [
+            {
+              "key": "rx_exam_date",
+              "en": "Date of eye exam",
+              "es": "Fecha del examen visual",
+              "type": "date",
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_location",
+              "en": "Clinic location",
+              "es": "Lugar de la clínica",
+              "maxLength": 160,
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_phone",
+              "en": "Fictional contact phone",
+              "es": "Teléfono ficticio de contacto",
+              "maxLength": 40,
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_provider_name",
+              "en": "Provider name on test prescription",
+              "es": "Nombre del profesional en la receta de prueba",
+              "maxLength": 120,
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_provider_license",
+              "en": "Fictional license number",
+              "es": "Número ficticio de licencia",
+              "maxLength": 64,
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_provider_signed",
+              "en": "Test slip marked as signed by provider",
+              "es": "Firma del profesional indicada en la planilla de prueba",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            }
+          ]
+        },
+        {
+          "id": "rx_lenses",
+          "en": "Prescribed lenses (OD / OS)",
+          "es": "Lentes recetadas (OD / OI)",
+          "optional": true,
+          "fields": [
+            {
+              "key": "rx_od_sphere",
+              "en": "Sphere (OD / right)",
+              "es": "Esfera (OD / derecho)",
+              "type": "number",
+              "unit": "D",
+              "step": 0.01,
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_od_cylinder",
+              "en": "Cylinder (OD / right)",
+              "es": "Cilindro (OD / derecho)",
+              "type": "number",
+              "unit": "D",
+              "step": 0.01,
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_od_axis",
+              "en": "Axis (OD / right)",
+              "es": "Eje (OD / derecho)",
+              "type": "number",
+              "unit": "°",
+              "step": 1,
+              "min": 0,
+              "max": 180,
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_od_add",
+              "en": "Add (OD / right)",
+              "es": "Adición (OD / derecho)",
+              "type": "number",
+              "unit": "D",
+              "step": 0.01,
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_os_sphere",
+              "en": "Sphere (OS / left)",
+              "es": "Esfera (OI / izquierdo)",
+              "type": "number",
+              "unit": "D",
+              "step": 0.01,
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_os_cylinder",
+              "en": "Cylinder (OS / left)",
+              "es": "Cilindro (OI / izquierdo)",
+              "type": "number",
+              "unit": "D",
+              "step": 0.01,
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_os_axis",
+              "en": "Axis (OS / left)",
+              "es": "Eje (OI / izquierdo)",
+              "type": "number",
+              "unit": "°",
+              "step": 1,
+              "min": 0,
+              "max": 180,
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_os_add",
+              "en": "Add (OS / left)",
+              "es": "Adición (OI / izquierdo)",
+              "type": "number",
+              "unit": "D",
+              "step": 0.01,
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            }
+          ]
+        },
+        {
+          "id": "rx_options",
+          "en": "Recommended use and lens options",
+          "es": "Uso recomendado y opciones de lentes",
+          "optional": true,
+          "fields": [
+            {
+              "key": "rx_distance",
+              "en": "Distance use",
+              "es": "Uso de lejos",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_reading",
+              "en": "Reading use",
+              "es": "Uso para lectura",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_full_time",
+              "en": "Full-time use",
+              "es": "Uso permanente",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_bifocals",
+              "en": "Bifocals recommended",
+              "es": "Bifocales recomendados",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_poly",
+              "en": "Polycarbonate lenses recommended",
+              "es": "Lentes de policarbonato recomendadas",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_progressive",
+              "en": "Progressive lenses recommended",
+              "es": "Lentes progresivas recomendadas",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_anti_glare",
+              "en": "Anti-glare coating",
+              "es": "Antirreflejo",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_transitions",
+              "en": "Photochromic lenses",
+              "es": "Lentes fotocromáticas",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_tint",
+              "en": "Tinting",
+              "es": "Tinte",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            }
+          ]
+        },
+        {
+          "id": "rx_fitting",
+          "en": "Prescription measurements and frame",
+          "es": "Medidas de la receta y armazón",
+          "optional": true,
+          "fields": [
+            {
+              "key": "rx_distance_pd",
+              "en": "Distance PD (binocular)",
+              "es": "Distancia pupilar binocular de lejos",
+              "type": "number",
+              "unit": "mm",
+              "min": 0,
+              "step": 0.1,
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_near_pd",
+              "en": "Near PD (binocular)",
+              "es": "Distancia pupilar binocular de cerca",
+              "type": "number",
+              "unit": "mm",
+              "min": 0,
+              "step": 0.1,
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_bifocal_height",
+              "en": "Bifocal height",
+              "es": "Altura del bifocal",
+              "type": "number",
+              "unit": "mm",
+              "min": 0,
+              "step": 0.1,
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_frame",
+              "en": "Frame type",
+              "es": "Tipo de armazón",
+              "type": "select",
+              "options": [
+                {
+                  "value": "metal",
+                  "en": "Metal",
+                  "es": "Metal"
+                },
+                {
+                  "value": "zyl",
+                  "en": "Zyl (acetate)",
+                  "es": "Zyl (acetato)"
+                },
+                {
+                  "value": "rimless",
+                  "en": "Rimless",
+                  "es": "Sin aro"
+                }
+              ],
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_frame_color",
+              "en": "Frame color",
+              "es": "Color de armazón",
+              "maxLength": 80,
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            }
+          ]
+        },
+        {
+          "id": "rx_receipt",
+          "en": "Prescription copy received",
+          "es": "Entrega de copia de la receta",
+          "optional": true,
+          "fields": [
+            {
+              "key": "rx_copy_received",
+              "en": "Copy received after the eye exam",
+              "es": "Copia recibida después del examen",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_recipient_name",
+              "en": "Fictional patient, parent or guardian name on slip",
+              "es": "Nombre ficticio del paciente, madre, padre o tutor en la planilla",
+              "maxLength": 120,
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_recipient_signed",
+              "en": "Test slip marked as signed by recipient",
+              "es": "Firma de quien recibe indicada en la planilla de prueba",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            },
+            {
+              "key": "rx_receipt_date",
+              "en": "Date of receipt",
+              "es": "Fecha de recepción",
+              "type": "date",
+              "source": "Community Vision Clinic lab slip · patient-provided reference"
+            }
+          ]
         }
       ],
-      "required_to_finalize": [
-        "title",
-        "plan"
-      ]
+      "required_to_finalize": []
     },
     {
       "id": "federal-consult-v2",
@@ -8268,11 +9820,113 @@
               "source": "https://www.gsa.gov/system/files/SF_513.pdf"
             }
           ]
+        },
+        {
+          "id": "report_screening",
+          "en": "Event report · screening results",
+          "es": "Reporte del evento · resultados del control",
+          "optional": true,
+          "fields": [
+            {
+              "key": "screen_abnormal_bp",
+              "en": "Blood pressure flagged as abnormal",
+              "es": "Presión arterial marcada como anormal",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            },
+            {
+              "key": "screen_abnormal_glucose",
+              "en": "Blood glucose flagged as abnormal",
+              "es": "Glucosa en sangre marcada como anormal",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            },
+            {
+              "key": "screen_abnormal_pulse",
+              "en": "Pulse flagged as abnormal",
+              "es": "Pulso marcado como anormal",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            },
+            {
+              "key": "screen_abnormal_spo2",
+              "en": "Oxygen saturation flagged as abnormal",
+              "es": "Saturación de oxígeno marcada como anormal",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Riverside County Banning Vision Report (August 2026) and clinic reporting request"
+            }
+          ]
         }
       ],
-      "required_to_finalize": [
-        "consult_report"
-      ],
+      "required_to_finalize": [],
       "metadata": {
         "clinical_validation_claim": false,
         "official_spanish_translation": false,

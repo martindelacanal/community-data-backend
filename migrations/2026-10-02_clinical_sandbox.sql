@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS clinical_sandbox_patient (
  sex varchar(12) NOT NULL,
  is_synthetic tinyint NOT NULL DEFAULT 1,
  openemr_patient_uuid varchar(64) NULL,
+ deleted_at datetime(3) NULL,
+ deleted_by int NULL,
  CONSTRAINT fk_clinical_patient_event FOREIGN KEY(event_id) REFERENCES clinical_sandbox_event(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;
 CREATE TABLE IF NOT EXISTS clinical_sandbox_grant (
@@ -97,9 +99,20 @@ CREATE TABLE IF NOT EXISTS clinical_sandbox_audit (
  id bigint NOT NULL AUTO_INCREMENT PRIMARY KEY,
  actor_user_id int NOT NULL,
  event_id int NULL,
+ patient_id int NULL,
  record_id char(36) NULL,
  action varchar(60) NOT NULL,
  revision int NULL,
  created_at datetime(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
  KEY idx_clinical_audit_event(event_id,created_at)
+) ENGINE=InnoDB;
+CREATE TABLE IF NOT EXISTS clinical_sandbox_vision_operations (
+ event_id INT NOT NULL PRIMARY KEY,
+ service_value_usd DECIMAL(12,2) UNSIGNED NULL,
+ licensed_providers INT UNSIGNED NULL,
+ volunteers INT UNSIGNED NULL,
+ technicians_opticians INT UNSIGNED NULL,
+ partner_staff INT UNSIGNED NULL,
+ revision INT UNSIGNED NOT NULL,
+ CONSTRAINT fk_clinical_vision_operations_event FOREIGN KEY(event_id) REFERENCES clinical_sandbox_event(id) ON DELETE CASCADE
 ) ENGINE=InnoDB;

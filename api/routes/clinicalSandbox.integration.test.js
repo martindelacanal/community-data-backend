@@ -33,6 +33,16 @@ test('synthetic clinical pilot: DB authorization, isolation, revocation, concurr
   assert.equal((await call('/events',admin,'POST',{name:'Synthetic test',start_date:'2026-10-02',end_date:'2026-10-03',mode:'real'})).status,403);
   async function event(label,grantSelf=true){const response=await call('/events',admin,'POST',{name:`Synthetic ${suffix} ${label}`,start_date:'2026-10-02',end_date:'2026-10-03',grant_self:grantSelf});assert.equal(response.status,201,JSON.stringify(response.data));events.push(response.data.event.id);return response.data.event;}
   const eventA=await event('A'),eventB=await event('B',false);
+  const operationsPath = `/events/${eventA.id}/reports/optometry/operations`;
+  const totals = {revision:0, service_value_usd:250.75, licensed_providers:1, volunteers:0, technicians_opticians:null, partner_staff:null};
+  assert.equal((await call(operationsPath,vol,'PUT',totals)).status,403);
+  const operationsRace = await Promise.all([call(operationsPath,admin,'PUT',totals), call(operationsPath,ops,'PUT',totals)]);
+  assert.deepEqual(operationsRace.map(r => r.status).sort(),[200,409]);
+  assert.deepEqual(operationsRace.find(r => r.status === 200).data.operations, {...totals,revision:1});
+  assert.equal((await call(operationsPath,admin,'PUT',{...totals,revision:1,volunteers:0.5})).status,400);
+  const cleared = await call(operationsPath,ops,'PUT',{...totals,revision:1,service_value_usd:null});
+  assert.equal(cleared.data.operations.revision,2);
+  assert.equal(cleared.data.operations.service_value_usd,null);
   const pathA=`/events/${eventA.id}/patients`, pathB=`/events/${eventB.id}/patients`;
   const patientsA=await call(pathA);assert.equal(patientsA.status,200);assert.deepEqual(patientsA.data.patients,[]);assert.equal(patientsA.headers.get('cache-control'),'no-store, private');
   assert.equal(eventB.can_write_all_specialties,true); assert.equal(eventB.grant,null);
@@ -50,6 +60,8 @@ test('synthetic clinical pilot: DB authorization, isolation, revocation, concurr
   assert.deepEqual(retry.map(result=>result.status).sort(),[200,201]);assert.equal(retry[0].data.patient.id,retry[1].data.patient.id);
   assert.equal((await call(pathA,ops,'POST',{...body,display_name:'Different Fictional Name'})).data.error,'IDEMPOTENCY_CONFLICT');
   const patient=retry[0].data.patient,patientB=(await call(pathB,admin,'POST',body)).data.patient;
+  const deletePath = pathA+'/'+patient.id;
+  const deletion = {confirmed:true,synthetic_code:patient.synthetic_code,confirmation_suffix:patient.synthetic_code.slice(-4)};
   assert.equal(patient.sex,'Unknown');assert.equal(patient.display_name,patientB.display_name);assert.notEqual(patient.synthetic_code,patientB.synthetic_code);
   assert.equal((await call(`/patients/${patientB.id}/export/fhir`,ops)).status,200);
   const searchName='Synthetic'+suffix, searchEmail='qaclinic-'+suffix+'@example.invalid', username='__clinical_'+suffix+'_Manager';
@@ -90,6 +102,7 @@ test('synthetic clinical pilot: DB authorization, isolation, revocation, concurr
   failBridge=true;const finalBody={revision,idempotency_key:`final_${suffix}`,synthetic_confirmed:true};assert.equal((await call(recordPath+'/finalize',vol,'POST',finalBody)).status,503);assert.equal((await call(recordPath,vol)).data.record.status,'draft');assert.equal((await call(recordPath,vol,'PATCH',{revision,data:draft.data,synthetic_confirmed:true})).data.error,'FINALIZATION_PENDING_RETRY');failBridge=false;
   assert.equal((await call(recordPath,vol)).data.record.finalization_pending,true);assert.equal((await call(recordPath,vol)).data.record.finalization_actor_id,vol.id);assert.equal((await call(recordPath+'/finalize',admin,'POST',finalBody)).status,403);
   failAfterNativeCommit=true;assert.equal((await call(recordPath+'/finalize',vol,'POST',finalBody)).status,503);assert.equal(nativeSaved,1);assert.equal((await call(recordPath,vol)).data.record.status,'draft');
+  assert.equal((await call(deletePath,ops,'DELETE',deletion)).data.error,'PATIENT_FINALIZATION_PENDING');
   const finalized=await call(recordPath+'/finalize',vol,'POST',finalBody);assert.equal(finalized.status,200,JSON.stringify(finalized.data));assert.equal(finalized.data.record.status,'final');assert.equal(finalized.data.record.sync_status,'synced');assert.equal(finalized.data.record.finalization_pending,false);
   assert.equal((await call(recordPath+'/finalize',vol,'POST',finalBody)).status,200);assert.equal(nativeSaved,1);
   assert.equal((await call(recordPath+'/amendments',ops,'POST',draft)).status,403);
@@ -180,6 +193,24 @@ test('synthetic clinical pilot: DB authorization, isolation, revocation, concurr
   await call(`/events/${eventA.id}/grants`,admin,'POST',grant);await db.query("UPDATE user SET enabled='N' WHERE id=?",[vol.id]);assert.equal((await call(recordPath,vol)).status,403);assert.equal((await call(fhirPath,vol)).status,403);assert.equal(attachmentDownloads,revokedDownloads,'Disabled accounts cannot export FHIR files');await db.query("UPDATE user SET enabled='Y' WHERE id=?",[vol.id]);
   const [[audit]]=await db.query('SELECT COUNT(*) total FROM clinical_sandbox_audit WHERE event_id=?',[eventA.id]);assert.ok(audit.total>=10);
   const [[nativeHealthCount]]=await db.query('SELECT COUNT(*) total FROM health_event WHERE slug LIKE ?',[`%${suffix}%`]);assert.equal(nativeHealthCount.total,0);
+  assert.equal((await call(deletePath,vol,'DELETE',deletion)).status,403);
+  assert.equal((await call(pathB+'/'+patient.id,ops,'DELETE',deletion)).status,404);
+  assert.equal((await call(deletePath,ops,'DELETE',{...deletion,confirmation_suffix:'wrong'})).status,400);
+  onAttachmentDownload=async()=>{
+   onAttachmentDownload=null;
+   assert.equal((await call(deletePath,ops,'DELETE',deletion)).status,204);
+  };
+  assert.equal((await call(fhirPath,admin)).status,404,'An export waiting on native attachments must discard the hidden history');
+  assert.equal((await call(deletePath,ops,'DELETE',deletion)).status,204,'Retrying a confirmed deletion is safe');
+  for(const listPath of [pathA,'/patients'])assert.equal((await call(listPath)).data.patients.some(p=>p.id===patient.id),false);
+  for(const directPath of [createPath,recordPath,recordPath+'/revisions',downloadPath,deletePath+'/export',fhirPath,eventFhirPath])assert.equal((await call(directPath)).status,404,directPath);
+  assert.equal((await call(createPath,ops,'POST',draft)).status,404);
+  assert.equal((await call(pathA,ops,'POST',body)).status,409,'Replaying creation does not restore a deleted patient');
+  assert.equal((await call(`/patients/${patientB.id}/records`)).status,200,'Another event remains available');
+  const [[deleted]]=await db.query('SELECT deleted_at,deleted_by FROM clinical_sandbox_patient WHERE id=?',[patient.id]);
+  assert.ok(deleted.deleted_at);assert.equal(deleted.deleted_by,ops.id);
+  const [[trail]]=await db.query("SELECT COUNT(*) total FROM clinical_sandbox_audit WHERE event_id=? AND patient_id=? AND actor_user_id=? AND action='patient.delete'",[eventA.id,patient.id,ops.id]);
+  assert.equal(trail.total,1);
  }finally{
   if(server)await new Promise(resolve=>server.close(resolve));
   if(events.length)await db.query('DELETE FROM clinical_sandbox_event WHERE id IN (?)',[events]);

@@ -393,6 +393,9 @@ node scripts/migrateHealthEventMedicalService.js
 log "Verificando la migracion del puesto de salida de Health Events."
 node scripts/migrateHealthEventExitStand.js
 
+log "Verificando el esquema de la clinica de prueba."
+node scripts/migrateClinicalSandbox.js --target=runtime
+
 pm2 restart "$app_name" --update-env --interpreter "$(command -v node)"
 
 ping_ready=0
