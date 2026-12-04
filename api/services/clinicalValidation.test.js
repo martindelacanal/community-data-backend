@@ -2,6 +2,16 @@
 const test=require('node:test');const assert=require('node:assert/strict');const sharp=require('sharp');
 const v=require('./clinicalValidation');
 const {deflateSync}=require('node:zlib');
+test('fictional patient demographics and identifiers remain compatible with the native and FHIR formats',()=>{
+ const body={synthetic_confirmed:true,display_name:'Fictional Name',date_of_birth:'2000-02-29',idempotency_key:'test-submission-1'};
+ const expected=v.newPatient({...body,manual_id:'cpTEST-Trial-12'},1,2);
+ assert.equal(expected.synthetic_code,'CPTEST-TRIAL-12');
+ assert.equal(expected.sex,'Unknown');
+ assert.match(v.newPatient(body,1,2).synthetic_code,/^CPTEST-[A-Za-z0-9-]+$/);
+ assert.notEqual(v.newPatient(body,1,2).synthetic_code,v.newPatient(body,1,3).synthetic_code);
+ for(const manual_id of ['CPTEST-','-Invalid','a'.repeat(41),'x_y','ß'])assert.throws(()=>v.newPatient({...body,manual_id},1,2),/INVALID_PATIENT_ID/);
+ for(const fields of [{date_of_birth:'2001-02-29'},{date_of_birth:null},{date_of_birth:'0000-04-05'},{display_name:' '},{display_name:'é'.repeat(51)},{sex:'other'}])assert.throws(()=>v.newPatient({...body,...fields},1,2),/INVALID_DATA/);
+});
 test('clinical schema rejects identity injection, impossible dates, ambiguous teeth and invalid numbers',()=>{
  assert.throws(()=>v.clinicalData('general',{patient_id:5}),/INVALID_DATA/);
  assert.throws(()=>v.clinicalData('general',{vitals:{oxygen_saturation_pct:101}}),/INVALID_DATA/);

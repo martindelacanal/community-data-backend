@@ -107,6 +107,26 @@ function synthetic(body) {
   if ((body.mode && body.mode !== 'synthetic') || body.is_test === false || body.is_synthetic === false || ['beneficiary_id','user_id','patient_uuid','openemr_patient_uuid'].some(k => k in body)) fail('REAL_DATA_FORBIDDEN',403);
 }
 function hash(value) { return crypto.createHash('sha256').update(typeof value === 'string' || Buffer.isBuffer(value) ? value : JSON.stringify(value)).digest('hex'); }
+function newPatient(body, eventId, actorId) {
+  synthetic(body);
+  keys(body, ['synthetic_confirmed', 'display_name', 'date_of_birth', 'sex', 'manual_id', 'idempotency_key']);
+  const name = text(body.display_name, 100, true);
+  const birthDate = date(body.date_of_birth, true);
+  if (birthDate < '1000-01-01') fail();
+  const sex = choice(body.sex, ['Male', 'Female', 'Unknown']) || 'Unknown';
+  const key = idempotency(body.idempotency_key);
+  let code;
+  if (body.manual_id == null || body.manual_id === '') {
+    // The random client key identifies one submission. This longer suffix cannot be entered manually.
+    code = 'CPTEST-AUTO-' + hash([Number(eventId), actorId, key]).slice(0, 40).toUpperCase();
+  } else {
+    if (typeof body.manual_id !== 'string') fail('INVALID_PATIENT_ID');
+    const suffix = body.manual_id.trim().replace(/^CPTEST-/i, '');
+    if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,39}$/.test(suffix)) fail('INVALID_PATIENT_ID');
+    code = 'CPTEST-' + suffix.toUpperCase();
+  }
+  return { display_name: name, date_of_birth: birthDate, sex, synthetic_code: code };
+}
 async function validateAttachment(file, options = {}) {
   if (!file || !file.buffer || !file.size || file.size > 5*1024*1024) fail('INVALID_ATTACHMENT');
   let buffer, mime, ext;
@@ -130,4 +150,4 @@ async function validateAttachment(file, options = {}) {
   if (buffer.length > 5*1024*1024) fail('ATTACHMENT_TOO_LARGE',413);
   return {buffer,mime_type:mime,filename:`synthetic-attachment.${ext}`,size_bytes:buffer.length,sha256:hash(buffer)};
 }
-module.exports = { SPECIALTIES, ClinicalError, fail, text, date, keys, number, choice, clinicalData, idempotency, synthetic, hash, validateAttachment };
+module.exports = { SPECIALTIES, ClinicalError, fail, text, date, keys, number, choice, clinicalData, idempotency, synthetic, hash, newPatient, validateAttachment };

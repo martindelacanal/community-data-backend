@@ -21,9 +21,9 @@ test('synthetic clinical pilot: DB authorization, isolation, revocation, concurr
   if(failAfterNativeCommit){failAfterNativeCommit=false;throw new ClinicalError('OPENEMR_UNAVAILABLE',503);}return result;
  },upload:async(r,p)=>{assert.match(p.idempotency_key,/^attach_[0-9a-f-]{36}_[0-9a-f]{64}$/);assert.equal(attachmentKeys.has(p.idempotency_key),false,'Different records must have distinct native attachment keys');attachmentKeys.add(p.idempotency_key);const id=crypto.randomUUID();attachments.set(id,Buffer.from(p.content_base64,'base64'));return {attachment_uuid:id};},download:async(r,id)=>{attachmentDownloads++;if(onAttachmentDownload)await onAttachmentDownload(r,id);const buffer=attachments.get(id);if(corruptAttachmentDownload){const corrupted=Buffer.from(buffer);corrupted[0]^=1;return corrupted;}return buffer;}};
  try{
-  const [roles]=await db.query("SELECT id,name FROM role WHERE name IN ('admin','eventvolunteer','beneficiary')");const roleMap=Object.fromEntries(roles.map(r=>[r.name,r.id]));
+  const [roles]=await db.query("SELECT id,name FROM role WHERE name IN ('admin','opsmanager','eventvolunteer','beneficiary')");const roleMap=Object.fromEntries(roles.map(r=>[r.name,r.id]));
   async function user(label,role){const [insert]=await db.query("INSERT INTO user(username,firstname,lastname,role_id,enabled,deleted,language) VALUES(?,?,?,?,'Y','N','en')",[`__clinical_${suffix}_${label}`,label,'Synthetic Pilot Test',roleMap[role]]);const u={id:insert.insertId,role};users.push(u);return u;}
-  const admin=await user('Admin','admin'),vol=await user('Clinician','eventvolunteer'),outsider=await user('Other','eventvolunteer'),beneficiary=await user('Beneficiary','beneficiary');
+  const admin=await user('Admin','admin'),vol=await user('Clinician','eventvolunteer'),outsider=await user('Other','eventvolunteer'),beneficiary=await user('Beneficiary','beneficiary'),ops=await user('Manager','opsmanager');
   const tokens=new Map(users.map(u=>[u.id,jwt.sign({data:JSON.stringify({...u,role:'admin'})},secret,{expiresIn:'15m'})]));
   const app=express();app.use(express.json({limit:'80kb'}));app.use('/api/clinical-sandbox',createClinicalSandboxRouter({db,env,adapter}));
   server=app.listen(0,'127.0.0.1');await new Promise(resolve=>server.once('listening',resolve));const base=`http://127.0.0.1:${server.address().port}/api/clinical-sandbox`;
@@ -31,16 +31,48 @@ test('synthetic clinical pilot: DB authorization, isolation, revocation, concurr
   assert.equal((await call('/events',null)).status,401);assert.equal((await call('/events',beneficiary)).status,403);
   env.CLINICAL_SANDBOX_ENABLED='false';assert.equal((await call('/events')).status,503);assert.equal((await call('/status')).data.enabled,false);env.CLINICAL_SANDBOX_ENABLED='true';
   assert.equal((await call('/events',admin,'POST',{name:'Synthetic test',start_date:'2026-10-02',end_date:'2026-10-03',mode:'real'})).status,403);
-  async function event(label){const response=await call('/events',admin,'POST',{name:`Synthetic ${suffix} ${label}`,start_date:'2026-10-02',end_date:'2026-10-03',grant_self:true});assert.equal(response.status,201,JSON.stringify(response.data));events.push(response.data.event.id);return response.data.event;}
-  const eventA=await event('A'),eventB=await event('B');
-  const patientsA=await call(`/events/${eventA.id}/patients`);assert.equal(patientsA.status,200);assert.equal(patientsA.data.patients.length,3);assert.equal(patientsA.headers.get('cache-control'),'no-store, private');
-  const patient=patientsA.data.patients[0],patientB=(await call(`/events/${eventB.id}/patients`)).data.patients[0];
+  async function event(label,grantSelf=true){const response=await call('/events',admin,'POST',{name:`Synthetic ${suffix} ${label}`,start_date:'2026-10-02',end_date:'2026-10-03',grant_self:grantSelf});assert.equal(response.status,201,JSON.stringify(response.data));events.push(response.data.event.id);return response.data.event;}
+  const eventA=await event('A'),eventB=await event('B',false);
+  const pathA=`/events/${eventA.id}/patients`, pathB=`/events/${eventB.id}/patients`;
+  const patientsA=await call(pathA);assert.equal(patientsA.status,200);assert.deepEqual(patientsA.data.patients,[]);assert.equal(patientsA.headers.get('cache-control'),'no-store, private');
+  assert.equal(eventB.can_write_all_specialties,true); assert.equal(eventB.grant,null);
+  const body={display_name:'Fictional Duplicate',date_of_birth:'2001-01-23',synthetic_confirmed:true,idempotency_key:crypto.randomUUID()};
+  assert.equal((await call(pathB,outsider,'POST',body)).status,403);
+  assert.equal((await call(pathA,admin,'POST',{...body,beneficiary_id:1})).status,403);
+  assert.equal((await call(pathA,admin,'POST',{...body,synthetic_confirmed:false})).status,400);
+  assert.equal((await call(pathA,admin,'POST',{...body,manual_id:'id/example'})).data.error,'INVALID_PATIENT_ID');
+  const manual={...body,manual_id:`trial-${suffix}`};
+  const manualRace=await Promise.all([call(pathA,admin,'POST',manual),call(pathB,ops,'POST',{...manual,manual_id:'CPTEST-'+manual.manual_id.toUpperCase()})]);
+  assert.deepEqual(manualRace.map(result=>result.status).sort(),[201,409]);
+  assert.equal(manualRace.find(result=>result.status===409).data.error,'PATIENT_ID_IN_USE');
+  assert.equal(manualRace.find(result=>result.status===201).data.patient.synthetic_code,'CPTEST-'+manual.manual_id.toUpperCase());
+  const retry=await Promise.all([call(pathA,ops,'POST',body),call(pathA,ops,'POST',body)]);
+  assert.deepEqual(retry.map(result=>result.status).sort(),[200,201]);assert.equal(retry[0].data.patient.id,retry[1].data.patient.id);
+  assert.equal((await call(pathA,ops,'POST',{...body,display_name:'Different Fictional Name'})).data.error,'IDEMPOTENCY_CONFLICT');
+  const patient=retry[0].data.patient,patientB=(await call(pathB,admin,'POST',body)).data.patient;
+  assert.equal(patient.sex,'Unknown');assert.equal(patient.display_name,patientB.display_name);assert.notEqual(patient.synthetic_code,patientB.synthetic_code);
+  assert.equal((await call(`/patients/${patientB.id}/export/fhir`,ops)).status,200);
+  const searchName='Synthetic'+suffix, searchEmail='qaclinic-'+suffix+'@example.invalid', username='__clinical_'+suffix+'_Manager';
+  await db.query('UPDATE user SET firstname=?,lastname=?,email=? WHERE id=?',[searchName,'Tester'+suffix,searchEmail,ops.id]);
+  for (const term of [searchName,'Tester'+suffix,searchName+' Tester'+suffix,searchEmail,username]) {
+    const found=await call('/staff?search='+encodeURIComponent(term));
+    assert.equal(found.status,200);assert.ok(found.data.staff.some(row=>row.id===ops.id && row.username===username));
+  }
   assert.equal((await call(`/events/${eventA.id}/patients`,vol)).status,403,'spoofed admin claim cannot bypass DB role');
   assert.equal((await call(`/events/${eventA.id}/grants`,vol)).status,403);
   const grant={user_id:vol.id,specialties:['general'],can_write:true,can_finalize:true};
   assert.equal((await call(`/events/${eventA.id}/grants`,admin,'POST',grant)).status,200);
+  assert.equal((await call(pathA,vol,'POST',{...body,idempotency_key:crypto.randomUUID()})).status,201);
+  assert.equal((await call(`/events/${eventB.id}/grants`,admin,'POST',{...grant,can_write:false,can_finalize:false})).status,200);
+  assert.equal((await call(pathB,vol,'POST',body)).status,403);
+  assert.equal((await call('/events',vol)).data.events.find(e=>e.id===eventA.id).can_write_all_specialties,false);
   const createPath=`/events/${eventA.id}/patients/${patient.id}/records`;
   const draft={specialty:'general',data:{complaint:'Fictional training visit',assessment:'Synthetic assessment',plan:'Synthetic plan',vitals:{pulse_bpm:72}},idempotency_key:`draft_${suffix}`,synthetic_confirmed:true};
+  const managerDraft = await call(pathB+'/'+patientB.id+'/records',ops,'POST',draft);
+  assert.equal(managerDraft.status,201,JSON.stringify(managerDraft.data));
+  const managerPath=`/events/${eventB.id}/records/${managerDraft.data.record.id}`;
+  assert.equal((await call(managerPath,admin,'PATCH',{...draft,revision:1})).status,200);
+  assert.equal((await call(managerPath+'/finalize',ops,'POST',{...draft,revision:2})).status,403);
   assert.equal((await call(`/events/${eventA.id}/patients/${patientB.id}/records`,vol,'POST',draft)).status,404);
   assert.equal((await call(createPath,vol,'POST',{...draft,is_test:false})).status,403);
   assert.equal((await call(createPath,vol,'POST',{...draft,beneficiary_id:5})).status,403);
@@ -60,6 +92,8 @@ test('synthetic clinical pilot: DB authorization, isolation, revocation, concurr
   failAfterNativeCommit=true;assert.equal((await call(recordPath+'/finalize',vol,'POST',finalBody)).status,503);assert.equal(nativeSaved,1);assert.equal((await call(recordPath,vol)).data.record.status,'draft');
   const finalized=await call(recordPath+'/finalize',vol,'POST',finalBody);assert.equal(finalized.status,200,JSON.stringify(finalized.data));assert.equal(finalized.data.record.status,'final');assert.equal(finalized.data.record.sync_status,'synced');assert.equal(finalized.data.record.finalization_pending,false);
   assert.equal((await call(recordPath+'/finalize',vol,'POST',finalBody)).status,200);assert.equal(nativeSaved,1);
+  assert.equal((await call(recordPath+'/amendments',ops,'POST',draft)).status,403);
+  assert.equal((await call(recordPath+'/attachments',ops,'POST',{})).status,403);
   assert.equal((await call(recordPath,vol,'PATCH',{revision:finalized.data.record.revision,data:draft.data,synthetic_confirmed:true})).status,409);
   const versions=await call(recordPath+'/revisions',vol);assert.equal(versions.status,200);assert.equal(versions.data.revisions.length,3);assert.equal(versions.data.revisions[0].status,'draft');assert.deepEqual(versions.data.revisions[0].data,draft.data);assert.equal(versions.data.revisions[2].status,'final');
   const amended=await call(recordPath+'/amendments',vol,'POST',{reason:'Correct synthetic demonstration',data:{...draft.data,findings:'Corrected fixture'},idempotency_key:`amend_${suffix}`,synthetic_confirmed:true});assert.equal(amended.status,201);assert.equal(amended.data.record.supersedes_record_id,record.id);assert.equal((await call(recordPath,vol)).data.record.status,'final');

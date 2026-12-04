@@ -17,20 +17,21 @@ Configure these values through the deployment's secret/configuration mechanism; 
 
 The current adapter uses the dedicated HMAC bridge with a native OpenEMR technical account. It does not use the earlier OAuth proposal. The exact request body, logical `/v1/...` route, nonce, timestamp and separate human actor context are signed. Connection failures return a fixed `503` response; they never mark a record synced. OpenEMR should be reachable only on the private network. Allow up to 90 seconds for an initial finalization containing patient, encounter and record calls; each individual call has a 30-second limit and redirects are disabled.
 
-All API paths below start with `/api/clinical-sandbox` and use the existing Bearer session. Current active user and role are loaded from the database for every request. Admitted roles are admin, opsmanager and eventvolunteer. Managers can read/manage private events; writes and finalization require explicit per-event specialty grants, including for managers. A manager can explicitly grant themself while creating an event.
+All API paths below start with `/api/clinical-sandbox` and use the existing Bearer session. The API reads the active user and role from the database on every request. Admins and operations managers can manage private events, add fictional patients and create or edit drafts across specialties. An event volunteer needs a current write grant for the selected event to add a fictional patient and for the corresponding specialty to write a draft. Amendments and attachments require an explicit specialty write grant for all roles. Finalization requires an explicit finalization grant. A manager can request an explicit self-grant when creating an event.
 
 ## API contract
 
 | Method/path | Result or input |
 | --- | --- |
 | `GET /status` | `enabled`, synthetic mode, `real_data_enabled:false`, OpenEMR configured/available, scanner availability and attachment types. |
-| `GET /events` | `{events}` accessible to the current actor. |
-| `POST /events` | `{name,start_date,end_date,grant_self}`; creates one private event with three fictitious patients, returns `{event}`. |
-| `GET /staff?search=...` | Manager-only matching active staff (minimum two characters), `{staff}`. |
+| `GET /events` | Returns accessible events with `can_write_all_specialties` and the actor's explicit specialty grant, when present. |
+| `POST /events` | Accepts `{name,start_date,end_date,grant_self}` and returns the new empty private event in `{event}`. |
+| `GET /staff?search=...` | Managers can find eligible active staff by name, full name, username or email (at least two characters). Returns `{staff}` with each account's username. |
 | `GET /events/:eventId/grants` | Manager-only `{grants}`, including revocations. |
 | `POST /events/:eventId/grants` | `{user_id,specialties,can_write,can_finalize}`; finalize requires write. |
 | `DELETE /events/:eventId/grants/:userId` | Revokes access for the next request, even with an existing JWT. |
 | `GET /patients` or `/events/:eventId/patients` | `{patients}` accessible fictitious fixtures. |
+| `POST /events/:eventId/patients` | Creates a fictional patient in the selected event. Send `display_name`, `date_of_birth`, `idempotency_key` and `synthetic_confirmed:true`. Optional fields are `sex` (Male, Female or Unknown) and `manual_id`. Returns `{patient}` with the unique `synthetic_code`. |
 | `GET /patients/:patientId/records` | `{records}` filtered by current event/specialty access; usable after event dates. |
 | `GET /patients/:patientId/export` | Audited JSON attachment with schema version, unit map and accessible history. `/records/export` is an alias. |
 | `GET /patients/:patientId/export/fhir` | FHIR R4 `Bundle` collection, `application/fhir+json`, including protected attachment bytes. Same event/specialty permissions. |
@@ -46,6 +47,8 @@ All API paths below start with `/api/clinical-sandbox` and use the existing Bear
 | `GET /events/:eventId/feedback` | Manager-only `{feedback}`. |
 
 History and export also have `/events/:eventId/patients/:patientId/...` forms. Record IDs are UUID strings; event/patient/user IDs are integers. No patient names or record contents belong in URLs, telemetry or logs. All clinical responses set `Cache-Control: no-store, private`.
+
+Fictional names can repeat. Manual IDs start with a letter or digit and allow up to 40 ASCII letters, digits and hyphens after the optional `CPTEST-` prefix. The server returns the prefix and converts the suffix to uppercase. A duplicate manual ID returns `409 PATIENT_ID_IN_USE`. For an automatic ID, omit `manual_id` and reuse the submission's random idempotency key on retry. The server returns the same patient for an exact automatic retry. The event, actor and key together identify that submission.
 
 Structured schema version 1 is implemented in `api/services/clinicalValidation.js`: common notes, dated follow-up, medications/allergies, explicit not-assessed fields, general/clearance vitals with named units, dental tooth notation and entries, optometry eyes, and clearance decision/restrictions. Missing values are preserved as absent/null; the module produces no clinical recommendation. Unknown fields, invalid measurement ranges and ambiguous tooth numbering are rejected.
 

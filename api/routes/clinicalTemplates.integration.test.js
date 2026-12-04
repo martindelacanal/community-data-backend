@@ -99,7 +99,9 @@ test('clinical templates v2: authenticated catalog, development DB roundtrips, i
     env.CLINICAL_SANDBOX_ENABLED = 'false'; expect(await call('/templates'), 503); env.CLINICAL_SANDBOX_ENABLED = 'true';
     const event = expect(await call('/events', admin, 'POST', { name: `Synthetic template testing ${suffix}`, start_date: '2026-10-06', end_date: '2026-10-07', grant_self: true }), 201).event;
     events.push(event.id);
-    const patient = expect(await call(`/events/${event.id}/patients`), 200).patients[0];
+    const patient = expect(await call(`/events/${event.id}/patients`, admin, 'POST', {
+      display_name: 'Template Test', date_of_birth: '1990-08-11', synthetic_confirmed: true, idempotency_key: crypto.randomUUID()
+    }), 201).patient;
     const createPath = `/events/${event.id}/patients/${patient.id}/records`;
     const recordPath = record => `/events/${event.id}/records/${record.id}`;
     const bySpecialty = Object.fromEntries(catalog.templates.map(template => [template.specialty, template]));
