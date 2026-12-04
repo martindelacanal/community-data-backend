@@ -12,12 +12,13 @@ for(const template of catalog.templates)for(const field of fields(template)){
 }
 const code=(key,display)=>({system:SYSTEM,code:key,display:displays.get(key)||display});
 const answered=value=>value!==null&&value!==undefined&&value!=='';
+const unitFor = field => field.fhir?.unit || ({ D:'[diop]', '°':'deg', mm:'mm' })[field.unit];
 function definition(template){
   const items=template.sections.map(section=>({linkId:section.id,text:section.en,type:'group',item:section.fields.map(field=>({
-    linkId:field.key,text:field.en,type:({number:'decimal',select:'choice',date:'date',datetime:'dateTime',textarea:'text'})[field.type]||'string',
+    linkId:field.key,text:field.en,type:field.integer?'integer':({number:'decimal',select:'choice',date:'date',datetime:'dateTime',textarea:'text'})[field.type]||'string',
     code:[code(field.key,field.en)],
     ...(field.type==='select'?{answerOption:field.options.map(option=>({valueCoding:code(`${field.key}--${option.value}`,option.en)}))}:{}),
-    ...(field.fhir?.unit?{extension:[{url:'http://hl7.org/fhir/StructureDefinition/questionnaire-unit',valueCoding:{system:'http://unitsofmeasure.org',code:field.fhir.unit}}]}:{}),
+    ...(unitFor(field)?{extension:[{url:'http://hl7.org/fhir/StructureDefinition/questionnaire-unit',valueCoding:{system:'http://unitsofmeasure.org',code:unitFor(field)}}]}:{}),
   }))}));
   items.push({linkId:'not_assessed',text:'Sections explicitly not assessed',type:'string',repeats:true});
   if(template.tooth_chart){
@@ -35,7 +36,7 @@ function answers(template,data){
       if(value===undefined)continue;
       const response={linkId:field.key,text:field.en};
       if(answered(value)){
-        const property=({number:'valueDecimal',date:'valueDate',datetime:'valueDateTime'})[field.type]||'valueString';
+        const property=field.integer?'valueInteger':({number:'valueDecimal',date:'valueDate',datetime:'valueDateTime'})[field.type]||'valueString';
         const option=field.type==='select'?field.options.find(o=>o.value===value):null;
         response.answer=[option?{valueCoding:code(`${field.key}--${value}`,option.en)}:{[property]:value}];
       }
