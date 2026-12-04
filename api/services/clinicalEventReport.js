@@ -1,4 +1,5 @@
 'use strict';
+const {collectMedicalDocumentation, addMedicalSections} = require('./clinicalMedicalReport');
 
 const ZIP_CODES = ['92220','92223','92230','92320','92404','92507','92544','92543','92545','92551','92553','92555','92557','92567','92570','92583'];
 const SCREENINGS = [
@@ -37,15 +38,21 @@ function anyFlag(answers) {
 // Count fields describe cumulative activity for one person at the event.
 function collectPatients(rows, specialty) {
   const patients = new Map();
+  const medical = specialty === 'general' || specialty === 'clearance';
   for (const row of rows) {
     let patient = patients.get(row.patient_id);
     if (!patient) {
       patient = { dob: row.dob, sex: row.sex, stand: {}, clearance: {}, seen: false };
+      if (medical) {
+        patient.forms = new Set();
+        patient.documented = new Set();
+      }
       patients.set(row.patient_id, patient);
     }
     const stand = row.specialty === specialty;
     if (stand) patient.seen = true;
     const data = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
+    if (medical && stand) collectMedicalDocumentation(patient, data || {});
     const fields = data?.template_version === 2 ? data.template_fields : data;
     const target = stand ? patient.stand : patient.clearance;
     for (const [key,value] of Object.entries(fields || {})) {
@@ -85,6 +92,23 @@ function buildEventReport(event, specialty, rows, includeClearance) {
   };
   const age=group('Age at event start','Edad al inicio del evento');
   categories(age,['0–16','17–35','36–50','51–100','101+'].map(key=>[key,key,key]),p=>demographicAge(p.dob,event.start_date));
+  const report = { event_name:event.name, start_date:event.start_date, end_date:event.end_date, specialty, total_patients:total, includes_clearance:includeClearance, sections };
+  function addSex() {
+    const sex=group('Sex recorded in the fictional profile','Sexo registrado en la ficha ficticia');
+    categories(sex,[['Female','Female','Femenino'],['Male','Male','Masculino']],p=>['Female','Male'].includes(p.sex)?p.sex:undefined);
+  }
+  function addScreening() {
+    const screens=group('Abnormal screening results','Resultados de control anormales');
+    const screening=(p,key)=>specialty === 'general' ? p.clearance[key] : p.stand[key] ?? (includeClearance ? p.clearance[key] : undefined);
+    metric(screens,'Any abnormal screening result','Al menos un resultado anormal',p=>yes(anyFlag(SCREENINGS.map(([key])=>screening(p,key)))));
+    for (const [key,en,es] of SCREENINGS) metric(screens,en,es,p=>yes(screening(p,key)));
+  }
+  if (specialty === 'general' || specialty === 'clearance') {
+    addSex();
+    addMedicalSections(specialty, {group, metric, categories, yes});
+    if (specialty === 'clearance' || includeClearance) addScreening();
+    return report;
+  }
 
   const zip=group('Fictional ZIP codes','Códigos ZIP ficticios');
   for (const code of ZIP_CODES) metric(zip,code,code,p=>categoric(zipFor(p.stand),code));
@@ -95,15 +119,11 @@ function buildEventReport(event, specialty, rows, includeClearance) {
   metric(zip,'Other ZIP unspecified','Otro ZIP sin especificar',p=>categoric(zipFor(p.stand),'other'));
   metric(zip,'Not reported','Sin informar',p=>!zipFor(p.stand));
 
-  const sex=group('Sex recorded in the fictional profile','Sexo registrado en la ficha ficticia');
-  categories(sex,[['Female','Female','Femenino'],['Male','Male','Masculino']],p=>['Female','Male'].includes(p.sex)?p.sex:undefined);
+  addSex();
   const ethnicity=group('Self-reported ethnicity','Etnia declarada');
   categories(ethnicity,[['hispanic','Hispanic','Hispana'],['black','Black or African American','Negra o afroamericana'],['white','White','Blanca'],['other','Other','Otra']],p=>p.stand.report_ethnicity);
 
-  const screens=group('Abnormal screening results','Resultados de control anormales');
-  const screening=(p,key)=>p.stand[key] ?? (includeClearance ? p.clearance[key] : undefined);
-  metric(screens,'Any abnormal screening result','Al menos un resultado anormal',p=>yes(anyFlag(SCREENINGS.map(([key])=>screening(p,key)))));
-  for (const [key,en,es] of SCREENINGS) metric(screens,en,es,p=>yes(screening(p,key)));
+  addScreening();
 
   const conditions=group('Reported or identified conditions','Afecciones informadas o identificadas');
   const dental=specialty==='dental';
@@ -151,7 +171,7 @@ function buildEventReport(event, specialty, rows, includeClearance) {
       return counts.length ? counts.reduce((a,b)=>a+b,0) : undefined;
     },'pairs');
   }
-  return { event_name:event.name, start_date:event.start_date, end_date:event.end_date, specialty, total_patients:total, includes_clearance:includeClearance, sections };
+  return report;
 }
 
 async function eventReportRows(db, eventId, specialty, includeClearance) {

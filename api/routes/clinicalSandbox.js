@@ -36,14 +36,14 @@ function createClinicalSandboxRouter(options = {}) {
     catch(e) { await c.rollback(); throw e; } finally {c.release();}
   }
   function manager(actor) { if (!MANAGERS.includes(actor.role)) v.fail('FORBIDDEN',403); }
-  async function grantFor(eventId,actor,connection=db) {
-    const [[grant]] = await connection.query('SELECT * FROM clinical_sandbox_grant WHERE event_id=? AND user_id=? AND revoked_at IS NULL',[eventId,actor.id]);
+  async function grantFor(eventId,actor,connection=db,lock=false) {
+    const [[grant]] = await connection.query(`SELECT * FROM clinical_sandbox_grant WHERE event_id=? AND user_id=? AND revoked_at IS NULL${lock?' FOR UPDATE':''}`,[eventId,actor.id]);
     return grant ? {...grant,specialties:json(grant.specialties),can_write:bool(grant.can_write),can_finalize:bool(grant.can_finalize)} : null;
   }
   async function access(eventId,actor,specialty=null,capability='read',connection=db,lockEvent=false) {
     const [[event]] = await connection.query(`SELECT * FROM clinical_sandbox_event WHERE id=? AND mode='synthetic'${lockEvent?' FOR UPDATE':''}`,[eventId]);
     if (!event) v.fail('NOT_FOUND',404);
-    const grant = await grantFor(eventId,actor,connection);
+    const grant = await grantFor(eventId,actor,connection,lockEvent);
     const managerAccess = MANAGERS.includes(actor.role) && ['read', 'draft'].includes(capability);
     if (!managerAccess && (!grant || (specialty && !grant.specialties.includes(specialty)) || (['write', 'draft'].includes(capability) && (!grant.can_write || !grant.specialties.length)) || (capability==='finalize' && !grant.can_finalize))) v.fail('FORBIDDEN',403);
     return {event,grant};
@@ -163,10 +163,10 @@ function createClinicalSandboxRouter(options = {}) {
   router.get('/events/:eventId/patients',wrap((req,res)=>patients(req,res,req.params.eventId)));
   router.get('/events/:eventId/reports/:specialty', wrap(async (req, res) => {
     const {eventId, specialty} = req.params;
-    if (!['dental','optometry'].includes(specialty)) v.fail('NOT_FOUND',404);
+    if (!v.SPECIALTIES.includes(specialty)) v.fail('NOT_FOUND',404);
     const actor = req.clinicalActor;
     const {event, grant} = await access(eventId, actor, specialty);
-    const includeClearance = MANAGERS.includes(actor.role) || grant?.specialties.includes('clearance') === true;
+    const includeClearance = specialty !== 'clearance' && (MANAGERS.includes(actor.role) || grant?.specialties.includes('clearance') === true);
     const rows = await eventReportRows(db, eventId, specialty, includeClearance);
     const report = buildEventReport({...event, start_date:isoDate(event.start_date), end_date:isoDate(event.end_date)}, specialty, rows, includeClearance);
     if (specialty === 'optometry') report.operations = await getVisionOperations(db, eventId);
@@ -202,9 +202,10 @@ function createClinicalSandboxRouter(options = {}) {
   router.delete('/events/:eventId/patients/:patientId',wrap(async(req,res)=>{
     const actor = req.clinicalActor;
     const {eventId,patientId} = req.params;
-    manager(actor);
     await transaction(async c => {
-      await access(eventId,actor,null,'read',c);
+      // Profile creation and removal share the event's write permission. Lock the
+      // current grant so a concurrent revocation or downgrade is ordered with deletion.
+      await access(eventId,actor,null,'draft',c,true);
       const [[patient]] = await c.query("SELECT id,synthetic_code,deleted_at FROM clinical_sandbox_patient WHERE id=? AND event_id=? AND is_synthetic=1 AND synthetic_code LIKE 'CPTEST-%' FOR UPDATE", [patientId,eventId]);
       if (!patient) v.fail('NOT_FOUND',404);
       if (req.body?.confirmed !== true || req.body?.synthetic_code !== patient.synthetic_code || req.body?.confirmation_suffix !== patient.synthetic_code.slice(-4)) v.fail('PATIENT_DELETE_CONFIRMATION_REQUIRED',400);

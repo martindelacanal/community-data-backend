@@ -193,24 +193,77 @@ test('synthetic clinical pilot: DB authorization, isolation, revocation, concurr
   await call(`/events/${eventA.id}/grants`,admin,'POST',grant);await db.query("UPDATE user SET enabled='N' WHERE id=?",[vol.id]);assert.equal((await call(recordPath,vol)).status,403);assert.equal((await call(fhirPath,vol)).status,403);assert.equal(attachmentDownloads,revokedDownloads,'Disabled accounts cannot export FHIR files');await db.query("UPDATE user SET enabled='Y' WHERE id=?",[vol.id]);
   const [[audit]]=await db.query('SELECT COUNT(*) total FROM clinical_sandbox_audit WHERE event_id=?',[eventA.id]);assert.ok(audit.total>=10);
   const [[nativeHealthCount]]=await db.query('SELECT COUNT(*) total FROM health_event WHERE slug LIKE ?',[`%${suffix}%`]);assert.equal(nativeHealthCount.total,0);
-  assert.equal((await call(deletePath,vol,'DELETE',deletion)).status,403);
+  assert.equal((await call(deletePath,outsider,'DELETE',deletion)).status,403,'An unassigned volunteer cannot delete a patient');
+  const otherDeletion={confirmed:true,synthetic_code:patientB.synthetic_code,confirmation_suffix:patientB.synthetic_code.slice(-4)};
+  assert.equal((await call(pathB+'/'+patientB.id,vol,'DELETE',otherDeletion)).status,403,'Write at event A cannot delete in read-only event B');
+  assert.equal((await call(pathA+'/'+patientB.id,vol,'DELETE',otherDeletion)).status,404,'An event writer cannot substitute a patient from another event');
+  assert.equal((await call(`/events/${eventB.id}/grants/${vol.id}`,admin,'DELETE')).status,200);
+  assert.equal((await call(pathB+'/'+patientB.id,vol,'DELETE',otherDeletion)).status,403,'Write at event A confers no access to unassigned event B');
   assert.equal((await call(pathB+'/'+patient.id,ops,'DELETE',deletion)).status,404);
   assert.equal((await call(deletePath,ops,'DELETE',{...deletion,confirmation_suffix:'wrong'})).status,400);
+  const downgrade = await db.getConnection();
+  try {
+    await downgrade.beginTransaction();
+    await downgrade.query('UPDATE clinical_sandbox_grant SET can_write=0,can_finalize=0 WHERE event_id=? AND user_id=?',[eventA.id,vol.id]);
+    const pendingDelete = call(deletePath,vol,'DELETE',deletion);
+    // Let the request reach the grant row while the unrelated session still owns its update lock.
+    // A snapshot-only permission check could see the previous writable grant and delete the chart.
+    const initial = await Promise.race([pendingDelete, new Promise(resolve=>setTimeout(()=>resolve(null),100))]);
+    assert.equal(initial,null,'The patient deletion waits for the uncommitted permission change');
+    await downgrade.commit();
+    assert.equal((await pendingDelete).status,403,'The committed downgrade is respected');
+  } finally {await downgrade.rollback();downgrade.release();}
+  assert.equal((await call(deletePath,vol,'DELETE',deletion)).status,403,'A read-only assignment cannot remove a profile');
+  assert.equal((await call(`/events/${eventA.id}/grants`,admin,'POST',{...grant,specialties:['dental'],can_finalize:false})).status,200);
+  assert.equal((await call(pathB+'/'+patient.id,vol,'DELETE',deletion)).status,403);
   onAttachmentDownload=async()=>{
    onAttachmentDownload=null;
-   assert.equal((await call(deletePath,ops,'DELETE',deletion)).status,204);
+   assert.equal((await call(deletePath,vol,'DELETE',deletion)).status,204,'The volunteer may remove the entire event profile with write access to one stand');
   };
   assert.equal((await call(fhirPath,admin)).status,404,'An export waiting on native attachments must discard the hidden history');
-  assert.equal((await call(deletePath,ops,'DELETE',deletion)).status,204,'Retrying a confirmed deletion is safe');
+  assert.equal((await call(deletePath,vol,'DELETE',deletion)).status,204,'A writer can retry a confirmed deletion');
+  assert.equal((await call(`/events/${eventA.id}/grants/${vol.id}`,admin,'DELETE')).status,200);
+  assert.equal((await call(deletePath,vol,'DELETE',deletion)).status,403,'A revoked writer cannot even replay the deletion');
+  assert.equal((await call(deletePath,ops,'DELETE',deletion)).status,204,'Operations managers retain their event management access');
   for(const listPath of [pathA,'/patients'])assert.equal((await call(listPath)).data.patients.some(p=>p.id===patient.id),false);
   for(const directPath of [createPath,recordPath,recordPath+'/revisions',downloadPath,deletePath+'/export',fhirPath,eventFhirPath])assert.equal((await call(directPath)).status,404,directPath);
   assert.equal((await call(createPath,ops,'POST',draft)).status,404);
   assert.equal((await call(pathA,ops,'POST',body)).status,409,'Replaying creation does not restore a deleted patient');
   assert.equal((await call(`/patients/${patientB.id}/records`)).status,200,'Another event remains available');
   const [[deleted]]=await db.query('SELECT deleted_at,deleted_by FROM clinical_sandbox_patient WHERE id=?',[patient.id]);
-  assert.ok(deleted.deleted_at);assert.equal(deleted.deleted_by,ops.id);
-  const [[trail]]=await db.query("SELECT COUNT(*) total FROM clinical_sandbox_audit WHERE event_id=? AND patient_id=? AND actor_user_id=? AND action='patient.delete'",[eventA.id,patient.id,ops.id]);
+  assert.ok(deleted.deleted_at);assert.equal(deleted.deleted_by,vol.id);
+  const [[trail]]=await db.query("SELECT COUNT(*) total,MIN(actor_user_id) actor FROM clinical_sandbox_audit WHERE event_id=? AND patient_id=? AND action='patient.delete'",[eventA.id,patient.id]);
   assert.equal(trail.total,1);
+  assert.equal(trail.actor,vol.id);
+
+  // A clinic-wide deletion removes the same profile from every stand's aggregate.
+  const reportingEvent = await event('four-stand reporting',false);
+  const eventPath = `/events/${reportingEvent.id}`;
+  const profile = (await call(eventPath+'/patients',ops,'POST',body)).data.patient;
+  const profilePath = `${eventPath}/patients/${profile.id}`;
+  const stands = ['general','clearance','dental','optometry'];
+  async function reportedPatients(eventId, stand) {
+    const response = await call(`/events/${eventId}/reports/${stand}`,ops);
+    assert.equal(response.status,200);
+    return response.data.total_patients;
+  }
+  for (const specialty of stands) {
+    const visit = await call(profilePath+'/records',ops,'POST',{
+      specialty,data:{},idempotency_key:crypto.randomUUID(),synthetic_confirmed:true
+    });
+    assert.equal(visit.status,201);
+    assert.equal(await reportedPatients(reportingEvent.id,specialty),1);
+  }
+  const grantWrite = await call(eventPath+'/grants',ops,'POST',{user_id:outsider.id,specialties:['dental'],can_write:true,can_finalize:false});
+  assert.equal(grantWrite.status,200);
+  const otherClinicBefore = await reportedPatients(eventB.id,'general');
+  assert.ok(otherClinicBefore > 0);
+  const removed = await call(profilePath,outsider,'DELETE',{
+    confirmed:true,synthetic_code:profile.synthetic_code,confirmation_suffix:profile.synthetic_code.slice(-4)
+  });
+  assert.equal(removed.status,204);
+  for (const specialty of stands) assert.equal(await reportedPatients(reportingEvent.id,specialty),0);
+  assert.equal(await reportedPatients(eventB.id,'general'),otherClinicBefore);
  }finally{
   if(server)await new Promise(resolve=>server.close(resolve));
   if(events.length)await db.query('DELETE FROM clinical_sandbox_event WHERE id IN (?)',[events]);

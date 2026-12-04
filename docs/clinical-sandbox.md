@@ -31,7 +31,7 @@ All API paths below start with `/api/clinical-sandbox` and use the existing Bear
 | `POST /events/:eventId/grants` | `{user_id,specialties,can_write,can_finalize}`; finalize requires write. |
 | `DELETE /events/:eventId/grants/:userId` | Revokes access for the next request, even with an existing JWT. |
 | `GET /patients` or `/events/:eventId/patients` | `{patients}` accessible fictitious fixtures. |
-| `DELETE /events/:eventId/patients/:patientId` | An admin or operations manager confirms the selected test ID and its last four characters. Returns 204 on success or a matching retry, and 409 if a native finalization is pending. |
+| `DELETE /events/:eventId/patients/:patientId` | Admins, operations managers and event volunteers with a current write grant for a stand in this event can remove the whole fictional profile across stands. The operator confirms the selected test ID and its last four characters. Returns 204 on success or an authorized matching retry, and 409 if a native finalization is pending. |
 | `POST /events/:eventId/patients` | Creates a fictional patient in the selected event. Send `display_name`, `date_of_birth`, `idempotency_key` and `synthetic_confirmed:true`. Optional fields are `sex` (Male, Female or Unknown) and `manual_id`. Returns `{patient}` with the unique `synthetic_code`. |
 | `GET /patients/:patientId/records` | `{records}` filtered by current event/specialty access; usable after event dates. |
 | `GET /patients/:patientId/export` | Audited JSON attachment with schema version, unit map and accessible history. `/records/export` is an alias. |
@@ -57,11 +57,15 @@ Structured schema version 1 is implemented in `api/services/clinicalValidation.j
 
 ## Event reports
 
-`GET /events/:eventId/reports/dental` and `GET /events/:eventId/reports/optometry` return aggregate counts for the selected private event. Administrators and operations managers can read both reports. Each volunteer needs read access to the requested specialty at that event. The endpoint returns the labels, counts and coverage needed for the screen, CSV download and printable report.
+`GET /events/:eventId/reports/:specialty` returns aggregate counts for General Medicine (`general`), Medical Clearance (`clearance`), Dental (`dental`) or Vision (`optometry`) at the selected private event. Administrators and operations managers can read all four reports. Each volunteer needs read access to the requested specialty at that event. The endpoint returns the labels, counts and coverage used on screen, in the CSV download and in the printable report.
 
 The cohort contains distinct active fictional patients with a saved draft or finalized visit at the selected stand. An amendment replaces the record it supersedes. For repeated independent visits, the most recent explicitly recorded answer to each question wins. Enter procedure and glasses counts as cumulative amounts for the patient at that event. A missing answer and a recorded zero produce different coverage and export values.
 
 Age is calculated on the event start date. Sex comes from the fictional profile. ZIP, ethnicity, services, conditions, referral reasons and screening results come from recorded fields. Where a stand has no screening answer, an explicit Medical Clearance flag can fill the gap if the viewer also has access to that specialty. The report never applies clinical thresholds to measurements or interprets free text as a diagnosis. Text entered in the dedicated other-condition field contributes to its aggregate category without exposing its contents.
+
+General Medicine covers the basic visit and the OpenEMR v2 template. Medical Clearance covers the simple vital-signs form and SF 513 consultations. The form-usage section shows how many people used either form and how many used both. Measurement and documentation rows count each person with evidence in at least one current visit. A complete blood pressure requires both components in the same visit. These indicators disclose neither the measurements nor the contents of a clinical note.
+
+General Medicine also counts affirmative structured review-of-systems responses, with family history labeled separately. Its abnormal-screening section requires access to Medical Clearance and uses the explicit flags there for the same patients and event. The Medical Clearance report uses its own explicit flags. Its decision rows use the basic form's recorded decision, and its SF 513 rows use the recorded urgency, consultation documentation and explicit responses about the encounter.
 
 Vision staffing counts and declared service value in USD are event-level entries maintained by a manager. They may be left blank. Reports and exports omit patient identifiers and visit-level detail.
 

@@ -66,6 +66,38 @@ test('event report HTTP and development DB: amendment replaces its parent, archi
     const vision=await call(manager,base+'/reports/optometry',200);
     assert.equal(vision.total_patients,0);
     assert.equal(vision.operations.service_value_usd,null);
+
+    const generalFinal=await snapshot(current.id,'general',{assessment:'Superseded QA note',vitals:{glucose_mg_dl:91}},'final');
+    await snapshot(current.id,'general',{plan:'Synthetic plan'},'draft',generalFinal);
+    await snapshot(archived.id,'general',{vitals:{glucose_mg_dl:90}});
+    const records=base+'/patients/'+current.id+'/records';
+    async function visit(specialty,data) {
+      await call(manager,records,201,{specialty,data,synthetic_confirmed:true,idempotency_key:crypto.randomUUID()});
+    }
+    await visit('general',{template_version:2,template_id:'openemr-general-v2',template_fields:{bps:118,bpd:79}});
+    await visit('clearance',{decision:'deferred',vitals:{pulse_bpm:75}});
+    await visit('clearance',{template_version:2,template_id:'federal-consult-v2',template_fields:{consult_urgency:'routine',consult_patient_examined:'yes'}});
+    await call(staff,base+'/reports/general',403);
+    await call(staff,base+'/reports/clearance',403);
+    await call(manager,base+'/grants',200,{user_id:staff.id,specialties:['general'],can_write:false,can_finalize:false});
+    const [general, generalStaff, clearance]=await Promise.all([
+      call(manager,base+'/reports/general',200),call(staff,base+'/reports/general',200),call(manager,base+'/reports/clearance',200)
+    ]);
+    assert.equal(general.total_patients,1);
+    assert.equal(metric(general,'Patients with a documented measurement','Systolic and diastolic in the same visit').count,1);
+    assert.equal(metric(general,'Patients with a documented measurement','Blood glucose').known,0);
+    assert.equal(metric(general,'Patients with recorded visit documentation','Assessment').known,0);
+    assert.equal(metric(general,'Abnormal screening results','Blood pressure').count,1);
+    assert.equal(generalStaff.includes_clearance,false);
+    assert.ok(!generalStaff.sections.some(section=>section.en==='Abnormal screening results'));
+    assert.equal(clearance.total_patients,1);
+    assert.equal(clearance.includes_clearance,false);
+    assert.equal(metric(clearance,'Form usage','Patients with both forms').count,1);
+    assert.equal(metric(clearance,'SF 513 consultation documentation (v2)','Patient examined').count,1);
+    assert.equal(metric(clearance,'Recorded Medical Clearance decision (v1)','Deferred').count,1);
+    await call(manager,base+'/grants',200,{user_id:staff.id,specialties:['clearance'],can_write:false,can_finalize:false});
+    const clearanceStaff=await call(staff,base+'/reports/clearance',200);
+    assert.deepEqual(clearanceStaff,clearance);
   } finally {
     if(server) await new Promise(resolve=>server.close(resolve));
     try {

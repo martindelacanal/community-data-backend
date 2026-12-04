@@ -57,3 +57,62 @@ test('age boundaries use birthdays at event start, unknown stays missing, and an
   assert.equal(measure(report,'Dental services','Dental X-rays').known,9);
   assert.equal(measure(report,'Dental services','Dental X-rays').count,0);
 });
+
+test('general visits count distinct patients across both versions and never combine blood pressure readings from separate visits',()=>{
+  const legacy=(id,data)=>record(id,'general',{}, {data});
+  const rows=[
+    legacy(1,{vitals:{systolic_mm_hg:122,oxygen_saturation_pct:0},assessment:'Private synthetic assessment',referral:'Private referral'}),
+    record(1,'general',{bpd:71,soap_plan:'Private care plan',diabetes:'YES',glaucoma_history:'NO'}),
+    record(1,'general',{diabetes:'N/A'}),
+    record(2,'general',{bps:119,bpd:76,asthma:'NO',glaucoma_history:'YES',temperature:99}),
+    record(1,'clearance',{}, {data:{screen_abnormal_bp:'yes',vitals:{glucose_mg_dl:155}}}),
+    record(15,'clearance',{}, {data:{screen_abnormal_spo2:'yes'}})
+  ];
+  const report=buildEventReport(event,'general',rows,true);
+  const measured='Patients with a documented measurement';
+  const documentation='Patients with recorded visit documentation';
+  const review='Affirmative structured review-of-systems responses (v2)';
+  assert.equal(report.total_patients,2);
+  assert.equal(measure(report,'Form usage','Patients with both forms').count,1);
+  assert.equal(measure(report,measured,'Blood pressure (at least one component)').count,2);
+  assert.equal(measure(report,measured,'Systolic and diastolic in the same visit').count,1);
+  assert.equal(measure(report,measured,'Oxygen saturation').count,1);
+  assert.equal(measure(report,measured,'Blood glucose').known,0); // Measurements belong to the stand that recorded them.
+  assert.equal(measure(report,documentation,'Assessment').count,1);
+  assert.equal(measure(report,documentation,'Plan').count,1);
+  assert.equal(measure(report,review,'Diabetes').known,0);
+  assert.equal(measure(report,review,'Family history of glaucoma').count,1);
+  assert.equal(measure(report,review,'Asthma').known,1);
+  assert.equal(measure(report,review,'Asthma').count,0);
+  assert.equal(measure(report,'Abnormal screening results','Blood pressure').count,1);
+  const restricted=buildEventReport(event,'general',rows,false);
+  assert.ok(!restricted.sections.some(s=>s.en==='Abnormal screening results'));
+  assert.doesNotMatch(JSON.stringify(report),/Private care plan|Private synthetic assessment|Private referral|1980-12-06/);
+});
+
+test('Medical Clearance covers v1 decisions and SF 513 responses without inferring a decision or screening result',()=>{
+  const rows=[
+    record(1,'clearance',{}, {data:{decision:'cleared',screen_abnormal_glucose:'yes',vitals:{glucose_mg_dl:105}}}),
+    record(1,'clearance',{}, {data:{decision:'deferred',screen_abnormal_glucose:'no'}}),
+    record(1,'clearance',{consult_urgency:'today',consult_bedside:'no',consult_records_reviewed:'yes',consult_report:'Private SF 513 text'}),
+    record(2,'clearance',{consult_urgency:'emergency',consult_patient_examined:'unknown',consult_provisional_diagnosis:'Private diagnosis',screen_abnormal_bp:'yes'}),
+    record(3,'clearance',{}, {data:{vitals:{systolic_mm_hg:200,diastolic_mm_hg:110}}})
+  ];
+  const report=buildEventReport(event,'clearance',rows,false);
+  const decisions='Recorded Medical Clearance decision (v1)';
+  const consult='SF 513 consultation documentation (v2)';
+  assert.equal(report.total_patients,3);
+  assert.equal(measure(report,'Form usage','SF 513 consultation (v2)').count,2);
+  assert.equal(measure(report,'Form usage','Medical Clearance / vital signs (v1)').count,2);
+  assert.equal(measure(report,decisions,'Cleared').count,0);
+  assert.equal(measure(report,decisions,'Deferred').count,1);
+  assert.equal(measure(report,decisions,'Not reported').count,2);
+  assert.equal(measure(report,'Recorded consultation urgency (SF 513)','Emergency').count,1);
+  assert.equal(measure(report,consult,'Records reviewed').count,1);
+  assert.equal(measure(report,consult,'Patient examined').known,0);
+  assert.equal(measure(report,consult,'Consultation report recorded').count,1);
+  assert.equal(measure(report,'Abnormal screening results','Blood pressure').count,1);
+  assert.equal(measure(report,'Abnormal screening results','Blood pressure').known,1);
+  assert.equal(measure(report,'Abnormal screening results','Blood glucose').count,0);
+  assert.doesNotMatch(JSON.stringify(report),/Private diagnosis|Private SF 513 text|1980-12-06/);
+});
