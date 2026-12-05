@@ -52,7 +52,7 @@ const healthEventAnalytics = require('../services/healthEventAnalytics');
 const healthEventWristbands = require('../services/healthEventWristbands');
 const { buildReservationUrl, manageReservation, cancelRegistrationAsManager, readReservationToken, ReservationError } = require('../services/healthEventReservation');
 const { saveParticipantRegistration } = require('../services/healthEventParticipantRegistration');
-const { medicalServiceRequiredSql } = require('../utils/healthMedicalService');
+const { medicalServiceRequiredSql, medicalServiceCodes } = require('../utils/healthMedicalService');
 const { bookAppointments, readMedicalServiceCounts, fetchSlotsWithBooked, fetchReplacementSlots } = require('../services/healthEventAppointments');
 const { changeAppointment, AppointmentChangeError } = require('../services/healthEventAppointmentChange');
 const { withLegacyMedicalQuestions, decodeLegacyMedicalAnswers } = require('../services/healthMedicalLegacyForm');
@@ -3139,26 +3139,57 @@ router.put('/health-events/:id(\\d+)/forms/:audience', verifyToken, requireAdmin
   }
 });
 
+function registrationSelection(eventId, role, query) {
+  const params = [eventId, role];
+  let from = 'FROM health_event_registration r INNER JOIN user u ON u.id = r.user_id';
+  let where = 'WHERE r.health_event_id = ? AND r.registration_role = ?';
+  const summary = `GROUP_CONCAT(CONCAT(sl.service_key, COALESCE(CONCAT(' (', REPLACE(a.medical_service, '_', ' '), ')'), ''),
+                     ' ', DATE_FORMAT(sl.slot_date, '%m/%d'), ' ', TIME_FORMAT(sl.start_time, '%H:%i'), ' [', a.status, ']')
+                     ORDER BY sl.slot_date, sl.start_time, a.id SEPARATOR ' | ')`;
+  let appointmentSummary = `(SELECT ${summary}
+    FROM health_event_appointment a INNER JOIN health_event_slot sl ON sl.id = a.slot_id WHERE a.registration_id = r.id)`;
+  let count = 'COUNT(*) AS total';
+  let groupBy = '';
+
+  const type = query.appointment_type;
+  if (type != null && type !== '') {
+    if (typeof type !== 'string' || role !== 'beneficiary') return null;
+    const match = /^(medical|slot):(.+)$/su.exec(type);
+    if (!match) return null;
+    const [, kind, value] = match;
+    if (kind === 'medical' && !medicalServiceCodes.includes(value)) return null;
+    if (kind === 'slot' && (!value.trim() || [...value].length > 40)) return null;
+
+    from += ` INNER JOIN health_event_appointment a ON a.registration_id = r.id
+              INNER JOIN health_event_slot sl ON sl.id = a.slot_id AND sl.health_event_id = r.health_event_id`;
+    where += ` AND r.status = 'registered' AND a.status = 'booked' AND ${kind === 'medical' ? 'a.medical_service' : 'sl.service_key'} = ?`;
+    params.push(value);
+    // Each joined row is one matching appointment. The table and CSV still have one row per registration.
+    count = 'COUNT(DISTINCT r.id) AS total, COUNT(*) AS appointment_total';
+    groupBy = 'GROUP BY r.id, u.id';
+    appointmentSummary = summary;
+  }
+  const search = String(query.search || '').trim();
+  if (search) {
+    where += " AND (CONCAT_WS(' ', u.firstname, u.lastname) LIKE ? OR u.email LIKE ? OR r.contact_email LIKE ? OR u.phone LIKE ?)";
+    const like = `%${search}%`;
+    params.push(like, like, like, like);
+  }
+  return { scope: `${from} ${where}`, params, count, groupBy, appointmentSummary };
+}
+
 router.get('/health-events/:id(\\d+)/registrations', verifyToken, requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const role = req.query.role === 'volunteer' ? 'volunteer' : 'beneficiary';
     const page = Math.max(Number.parseInt(req.query.page, 10) || 1, 1);
     const pageSize = Math.min(Math.max(Number.parseInt(req.query.pageSize, 10) || 25, 1), 200);
-    const search = String(req.query.search || '').trim();
-
-    const params = [id, role];
-    let searchFilter = '';
-    if (search) {
-      searchFilter = " AND (CONCAT_WS(' ', u.firstname, u.lastname) LIKE ? OR u.email LIKE ? OR r.contact_email LIKE ? OR u.phone LIKE ?)";
-      const like = `%${search}%`;
-      params.push(like, like, like, like);
-    }
+    const selection = registrationSelection(id, role, req.query);
+    if (!selection) return res.status(400).json({ error: 'INVALID_APPOINTMENT_TYPE' });
+    const { scope, params, count, groupBy, appointmentSummary } = selection;
 
     const [countRows] = await mysqlConnection.promise().query(
-      `SELECT COUNT(*) AS total
-       FROM health_event_registration r INNER JOIN user u ON u.id = r.user_id
-       WHERE r.health_event_id = ? AND r.registration_role = ?${searchFilter}`, params);
+      `SELECT ${count} ${scope}`, params);
 
     const [rows] = await mysqlConnection.promise().query(
       `SELECT r.id AS registration_id, r.user_id, u.firstname, u.lastname, u.email, u.username, u.phone,
@@ -3168,20 +3199,14 @@ router.get('/health-events/:id(\\d+)/registrations', verifyToken, requireAdmin, 
                  FROM health_event_registration_date d WHERE d.registration_id = r.id) AS dates,
               (SELECT COUNT(*) FROM health_event_scan s
                  WHERE s.registration_id = r.id AND s.scan_type = 'checkin') AS checkins,
-              (SELECT GROUP_CONCAT(CONCAT(sl.service_key, COALESCE(CONCAT(' (', REPLACE(a.medical_service, '_', ' '), ')'), ''),
-                      ' ', DATE_FORMAT(sl.slot_date, '%m/%d'), ' ',
-                      TIME_FORMAT(sl.start_time, '%H:%i'), ' [', a.status, ']')
-                      ORDER BY sl.slot_date, sl.start_time, a.id SEPARATOR ' | ')
-                 FROM health_event_appointment a INNER JOIN health_event_slot sl ON sl.id = a.slot_id
-                 WHERE a.registration_id = r.id) AS appointment_summary
-       FROM health_event_registration r INNER JOIN user u ON u.id = r.user_id
-       WHERE r.health_event_id = ? AND r.registration_role = ?${searchFilter}
+              ${appointmentSummary} AS appointment_summary
+       ${scope} ${groupBy}
        ORDER BY r.id DESC LIMIT ? OFFSET ?`, [...params, pageSize, (page - 1) * pageSize]);
 
     if (role === 'volunteer') {
       for (const row of rows) row.approval_status = volunteerApprovalStatus(row.status);
     }
-    res.status(200).json({ total: countRows[0].total, page, pageSize, rows });
+    res.status(200).json({ ...countRows[0], page, pageSize, rows });
   } catch (error) {
     logger.error('GET /health-events/:id/registrations error: ' + error.message);
     res.status(500).json({ error: 'INTERNAL', message: 'Internal server error' });
@@ -3221,6 +3246,9 @@ router.get('/health-events/:id(\\d+)/registrations/csv', verifyToken, requireAdm
     const id = Number(req.params.id);
     const role = req.query.role === 'volunteer' ? 'volunteer' : 'beneficiary';
     const lang = req.query.lang === 'es' ? 'es' : 'en';
+    const selection = registrationSelection(id, role, req.query);
+    if (!selection) return res.status(400).json({ error: 'INVALID_APPOINTMENT_TYPE' });
+    const { scope, params, groupBy, appointmentSummary } = selection;
     const event = await getEventById(id);
     if (!event) {
       return res.status(404).json({ error: 'NOT_FOUND' });
@@ -3238,15 +3266,9 @@ router.get('/health-events/:id(\\d+)/registrations/csv', verifyToken, requireAdm
                  FROM health_event_registration_date d WHERE d.registration_id = r.id) AS dates,
               (SELECT COUNT(*) FROM health_event_scan s
                  WHERE s.registration_id = r.id AND s.scan_type = 'checkin') AS checkins,
-              (SELECT GROUP_CONCAT(CONCAT(sl.service_key, COALESCE(CONCAT(' (', REPLACE(a.medical_service, '_', ' '), ')'), ''),
-                      ' ', DATE_FORMAT(sl.slot_date, '%m/%d'), ' ',
-                      TIME_FORMAT(sl.start_time, '%H:%i'), ' [', a.status, ']')
-                      ORDER BY sl.slot_date, sl.start_time, a.id SEPARATOR ' | ')
-                 FROM health_event_appointment a INNER JOIN health_event_slot sl ON sl.id = a.slot_id
-                 WHERE a.registration_id = r.id) AS appointment_summary
-       FROM health_event_registration r INNER JOIN user u ON u.id = r.user_id
-       WHERE r.health_event_id = ? AND r.registration_role = ?
-       ORDER BY r.id DESC`, [id, role]);
+              ${appointmentSummary} AS appointment_summary
+       ${scope} ${groupBy}
+       ORDER BY r.id DESC`, params);
 
     const [answerRows] = await mysqlConnection.promise().query(
       `SELECT a.registration_id, a.question_id, a.answer_text, a.answer_number, a.answer_date, a.other_text,
@@ -3257,8 +3279,7 @@ router.get('/health-events/:id(\\d+)/registrations/csv', verifyToken, requireAdm
                  FROM health_event_answer_option ao INNER JOIN health_event_question_option o ON o.id = ao.option_id
                  WHERE ao.answer_id = a.id) AS options_es
        FROM health_event_answer a
-       INNER JOIN health_event_registration r ON r.id = a.registration_id
-       WHERE r.health_event_id = ? AND r.registration_role = ?`, [id, role]);
+       WHERE a.registration_id IN (SELECT r.id ${scope})`, params);
 
     const answersByRegistration = new Map();
     for (const answer of answerRows) {
