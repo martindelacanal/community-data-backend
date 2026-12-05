@@ -2,6 +2,18 @@
 const catalog = require('../data/clinical-templates.v2.json');
 const byId = new Map(catalog.templates.map(template => [template.id, template]));
 const fields = template => template.sections.flatMap(section => section.fields);
+// Older clients render every entry in fields. Only history views need retired definitions.
+const publicCatalog = {
+  ...catalog,
+  templates: catalog.templates.map(template => ({
+    ...template,
+    sections: template.sections.map(section => ({
+      ...section,
+      fields: section.fields.filter(field => !field.retired),
+      retired_fields: section.fields.filter(field => field.retired)
+    }))
+  }))
+};
 const screeningFields = byId.get('federal-consult-v2').sections.find(section => section.id === 'report_screening').fields;
 function templateFor(specialty, data) {
   if (data?.template_version !== 2) return null;
@@ -16,4 +28,4 @@ function readyToFinalize(specialty, data) {
 function sameTemplate(before, after) {
   return (before.template_version||1)===(after.template_version||1) && before.template_id===after.template_id;
 }
-module.exports = {catalog, fields, screeningFields, templateFor, readyToFinalize, sameTemplate};
+module.exports = {catalog, publicCatalog, fields, screeningFields, templateFor, readyToFinalize, sameTemplate};

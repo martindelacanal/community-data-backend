@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const templates = require('./clinicalTemplates');
-const { clinicalData } = require('./clinicalValidation');
+const { clinicalData, clinicalDataForWrite } = require('./clinicalValidation');
 const { createFhirBundle } = require('./clinicalFhir');
 
 const bySpecialty = Object.fromEntries(templates.catalog.templates.map(template => [template.specialty, template]));
@@ -20,6 +20,7 @@ function valueFor(field, index) {
 }
 function fullData(template) {
   const data = { template_version: 2, template_id: template.id, template_fields: Object.fromEntries(templates.fields(template).map((field, index) => [field.key, valueFor(field, index)])) };
+  for (const field of templates.fields(template)) if (field.procedureStatusKey) data.template_fields[field.procedureStatusKey] = 'yes';
   if (template.tooth_chart) Object.assign(data, { tooth_notation: 'universal', teeth: [{ number: '1', condition: 'Fictional adult finding', treatment: 'Fictional adult treatment' }, { number: 'A', condition: 'Fictional primary finding', treatment: 'Fictional primary treatment' }] });
   return data;
 }
@@ -48,10 +49,10 @@ function dataAtBytes(template, bytes) {
   throw new Error('Catalog has insufficient text capacity for the byte-boundary fixture');
 }
 
-test('all 600 catalog fields retain their typed values through validation and JSON storage', () => {
+test('all current and historical catalog fields retain their typed values through validation and JSON storage', () => {
   assert.equal(templates.catalog.schema_version, 2);
   assert.equal(templates.catalog.templates.length, 4);
-  assert.equal(templates.catalog.templates.reduce((sum, template) => sum + templates.fields(template).length, 0), 600);
+  assert.equal(templates.catalog.templates.reduce((sum, template) => sum + templates.fields(template).length, 0), 603);
   for (const template of templates.catalog.templates) {
     const input = fullData(template);
     const validated = clinicalData(template.specialty, input);
@@ -60,6 +61,24 @@ test('all 600 catalog fields retain their typed values through validation and JS
     assert.equal(templates.templateFor(template.specialty, input).id, template.id);
     assert.equal(new Set(templates.fields(template).map(field => field.key)).size, templates.fields(template).length);
     assert.ok(template.sources.length > 0);
+  }
+});
+
+test('dental procedure status and count can be entered independently and must agree when both are provided', () => {
+  const pairs = templates.fields(bySpecialty.dental).filter(field => field.procedureStatusKey);
+  assert.deepEqual(pairs.map(field => field.key), ['dental_extractions_count', 'dental_fillings_count', 'dental_xrays_count']);
+  for (const field of pairs) {
+    const data = (status, count) => dataWith('dental', {
+      ...(status === undefined ? {} : { [field.procedureStatusKey]:status }),
+      ...(count === undefined ? {} : { [field.key]:count })
+    });
+    for (const pair of [[undefined,undefined],['yes',undefined],['no',undefined],['unknown',undefined],[undefined,0],[undefined,3],['yes',2],['no',0]]) {
+      const input = data(...pair);
+      assert.deepEqual(clinicalDataForWrite('dental',input),input,field.key);
+    }
+    for (const pair of [['yes',0],['no',1],['unknown',0],['unknown',3],['not recorded',undefined],[undefined,-1],[undefined,1.5]]) {
+      assert.throws(() => clinicalDataForWrite('dental',data(...pair)), /INVALID_DATA/,field.key);
+    }
   }
 });
 

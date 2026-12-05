@@ -4,16 +4,16 @@ The clinical sandbox uses versioned documentation templates for fictional patien
 
 ## Catalog and provenance
 
-`api/data/clinical-templates.v2.json` is the executable catalog. `GET /api/clinical-sandbox/templates` returns it to authenticated, currently enabled staff admitted to the clinical sandbox. The endpoint uses the existing no-store response policy and feature flag. A catalog contains no patient data; per-event grants still govern reading, writing and finalizing records.
+`api/data/clinical-templates.v2.json` is the executable catalog. `GET /api/clinical-sandbox/templates` returns its active fields and separate historical definitions to authenticated, currently enabled staff admitted to the clinical sandbox. The endpoint uses the existing no-store response policy and feature flag. A catalog contains no patient data; per-event grants still govern reading, writing and finalizing records.
 
 | Template ID | Specialty | Fields | Documentation sources |
 | --- | --- | ---: | --- |
 | `openemr-general-v2` | `general` | 209 | OpenEMR SOAP, Vitals, ROS, Physical Exam and history |
-| `federal-dental-v2` | `dental` | 170 | IHS 42-1, GSA SF603, OpenEMR SOAP and the Banning dental clinic report |
+| `federal-dental-v2` | `dental` | 171 | IHS 42-1, GSA SF603, OpenEMR SOAP and the Banning dental clinic report |
 | `openemr-eye-v2` | `optometry` | 197 | OpenEMR Eye Exam, the Community Vision Clinic prescription slip and the Banning vision report |
 | `federal-consult-v2` | `clearance` | 24 | GSA SF513 consultation and four optional screening interpretations |
 
-The four templates contain 600 optional fields. Catalog `sources` and per-field `source` entries retain attribution. OpenEMR source is pinned to tag `v8_4_1`, commit `a43edad9ea6d969fcbcc1df7d8ccc50ad34fd872`; the source snapshot and its license are retained under `deliverables/clinical-templates-2026-10-06`. English source labels are accompanied by independent Spanish assistance labels. These translations are not represented as officially authorized or clinically validated translations.
+The four templates contain 601 active optional fields and two retired Dental fields preserved for history. Catalog `sources` and per-field `source` entries retain attribution. OpenEMR source is pinned to tag `v8_4_1`, commit `a43edad9ea6d969fcbcc1df7d8ccc50ad34fd872`; the source snapshot and its license are retained under `deliverables/clinical-templates-2026-10-06`. English source labels are accompanied by independent Spanish assistance labels. These translations are not represented as officially authorized or clinically validated translations.
 
 Dental history follows [IHS 42-1, revision 4/2021](https://www.ihs.gov/DOH/documents/forms/IHS%2042-1%20%28Health%20History%29%204-2021.pdf). All history groups, the two wellbeing questions, personal safety, substances, allergy choices and six medication rows are available as optional pilot fields. The wellbeing questions retain their frequency choices without calculating a score or diagnosis. The [IHS reuse policy](https://www.ihs.gov/disclaimers/) allows document reproduction unless otherwise stated; third-party content and images have separate restrictions. The adaptation includes no agency logos or copied artwork.
 
@@ -43,7 +43,7 @@ The outer request still carries `specialty`, `synthetic_confirmed:true` and an i
 
 Dates use real calendar dates in `YYYY-MM-DD`. Datetimes require UTC ISO format, with seconds and optional three-digit milliseconds, and are stored with milliseconds. Text obeys its catalog byte limit (2,000 bytes when no field limit is specified). The complete normalized record is limited to 64 KiB of UTF-8 JSON; one byte more returns `CLINICAL_RECORD_TOO_LARGE` with HTTP 413. This is a storage/input safeguard, not a physiological range or clinical decision rule.
 
-Absent answers are not inserted as negative or normal findings. Null and omitted answers carry no asserted value. `unknown` is available where defined; it is an explicit response rather than a default. `not_assessed` contains unique section IDs from the selected template and cannot mark a section that also has answered fields. Every clinical answer is optional, including at finalization. Numeric values alone do not establish an abnormal screening result.
+Absent answers are not inserted as negative or normal findings. Null and omitted answers carry no asserted value. `unknown` is available where defined; it is an explicit response rather than a default. `not_assessed` contains unique section IDs from the selected template and cannot mark a section that also has answered active fields. Every clinical answer is optional, including at finalization. Numeric values alone do not establish an abnormal screening result.
 
 Dental records additionally allow `tooth_notation` (`universal` or `fdi`) and up to 52 `teeth` entries containing `number`, `condition` and `treatment`. Numbering must be explicit, and both adult and primary tooth identifiers are supported. Unselected teeth are not assumed normal.
 
@@ -80,7 +80,7 @@ $env:RUN_CLINICAL_SANDBOX_INTEGRATION='development'
 node --test api/routes/clinicalTemplates.integration.test.js
 ```
 
-Coverage includes all 600 fields through validation/JSON/DB/native payload/FHIR, numeric coercion rejection, invalid options/dates/unknown fields, the exact 64 KiB boundary, readiness before native calls, template immutability in PATCH/amendments, authorization/revocation, source units, zero/negative optics and mixed-version questionnaire references. These suites supplement the existing clinical sandbox, bridge and FHIR tests.
+Coverage includes all 603 current and historical field definitions through validation/JSON/DB/native payload/FHIR, numeric coercion rejection, invalid options/dates/unknown fields, the exact 64 KiB boundary, readiness before native calls, template immutability in PATCH/amendments, authorization/revocation, source units, zero/negative optics and mixed-version questionnaire references. These suites supplement the existing clinical sandbox, bridge and FHIR tests.
 
 The separate live smoke at `deliverables/clinical-templates-2026-10-06/live-smoke.cjs` requires `--run` after native v2 deployment and a TLS-verified localhost tunnel on port 18443. It reads an existing active DEV admin without modifying the account, uses short-lived local JWTs only in memory, creates one private `CLINICAL TEMPLATE QA` event with fictitious CPTEST patients and an admin event grant, finalizes all four specialties through the actual bridge, reads native schema/data back, reopens backend records and exports FHIR. It retains only fictional evidence. The result report contains checks and synthetic identifiers; no credentials are written to reports. `qa-bridge.json`, environment files and secrets must never be committed or printed.
 

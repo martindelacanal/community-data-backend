@@ -8,10 +8,11 @@ const jwt = require('jsonwebtoken');
 const mysql = require('mysql2/promise');
 const { databaseConfig } = require('../../scripts/migrateHealthWristbands');
 const { createClinicalSandboxRouter } = require('./clinicalSandbox');
-const { catalog, fields } = require('../services/clinicalTemplates');
+const { catalog, publicCatalog, fields } = require('../services/clinicalTemplates');
+const { hash } = require('../services/clinicalValidation');
 
 function fullData(template) {
-  const templateFields = Object.fromEntries(fields(template).map((field, index) => {
+  const templateFields = Object.fromEntries(fields(template).filter(field => !field.retired).map((field, index) => {
     let value;
     if (field.format === 'zip5') value = '97201';
     else if (field.integer) value = 3;
@@ -22,6 +23,7 @@ function fullData(template) {
     else value = `Synthetic ${field.key}`.slice(0, field.maxLength ?? 2000).trim();
     return [field.key, value];
   }));
+  for (const field of fields(template)) if (field.procedureStatusKey) templateFields[field.procedureStatusKey] = 'yes';
   const data = { template_version: 2, template_id: template.id, template_fields: templateFields };
   if (template.tooth_chart) Object.assign(data, { tooth_notation: 'universal', teeth: [{ number: 'A', condition: 'Fictional primary tooth finding', treatment: 'Fictional follow-up' }, { number: '32', condition: 'Fictional adult tooth finding', treatment: null }] });
   return data;
@@ -96,7 +98,11 @@ test('clinical templates v2: authenticated catalog, development DB roundtrips, i
     expect(await call('/templates', null), 401);
     expect(await call('/templates', beneficiary), 403);
     const available = await call('/templates', clinician); expect(available, 200);
-    assert.deepEqual(available.data, catalog);
+    assert.deepEqual(available.data, publicCatalog);
+    const definitions = specialty => available.data.templates.find(template => template.specialty === specialty).sections;
+    assert.deepEqual(definitions('dental').flatMap(section => section.retired_fields).map(field => field.key), ['condition_glaucoma','condition_cataracts']);
+    assert.ok(definitions('dental').every(section => section.fields.every(field => !field.retired)));
+    assert.ok(definitions('optometry').flatMap(section => section.fields).some(field => field.key === 'condition_glaucoma'));
     assert.equal(available.headers.get('cache-control'), 'no-store, private');
     env.CLINICAL_SANDBOX_ENABLED = 'false'; expect(await call('/templates'), 503); env.CLINICAL_SANDBOX_ENABLED = 'true';
     const event = expect(await call('/events', admin, 'POST', { name: `Synthetic template testing ${suffix}`, start_date: '2026-10-06', end_date: '2026-10-07', grant_self: true }), 201).event;
@@ -120,6 +126,8 @@ test('clinical templates v2: authenticated catalog, development DB roundtrips, i
       ['general', dataBySpecialty.dental, 'INVALID_CLINICAL_TEMPLATE'],
       ['general', { ...dataBySpecialty.general, template_fields: { bps: '120' } }, 'INVALID_DATA'],
       ['dental', { ...dataBySpecialty.dental, template_fields: { dental_hypertension: 'sometimes' } }, 'INVALID_DATA'],
+      ['dental', { ...dataBySpecialty.dental, template_fields: { condition_cataracts:'yes' } }, 'RETIRED_CLINICAL_FIELD'],
+      ['dental', { ...dataBySpecialty.dental, template_fields: { dental_xrays_performed:'no',dental_xrays_count:1 } }, 'INVALID_DATA'],
       ['general', { ...dataBySpecialty.general, template_fields: { unknown_answer: 'Fictional' } }, 'INVALID_DATA'],
       ['general', { ...dataBySpecialty.general, assessment: 'Mixed schema answer' }, 'INVALID_DATA'],
       ['general', { template_id: bySpecialty.general.id, template_fields: {} }, 'INVALID_DATA'],
@@ -139,6 +147,22 @@ test('clinical templates v2: authenticated catalog, development DB roundtrips, i
       expect(await call(recordPath(incomplete) + '/finalize', clinician, 'POST', { revision: incomplete.revision, synthetic_confirmed: true, idempotency_key: `incomplete_${suffix}_${template.specialty}` }), 200);
     }
     assert.equal(nativePatientCalls, catalog.templates.length, 'Each reviewed blank form can reach the native bridge');
+    // Seed a pre-retirement dental draft and its original snapshot in this synthetic event.
+    const activeDental = dataBySpecialty.dental;
+    const historicalDental = { ...activeDental, template_fields: { ...activeDental.template_fields, condition_glaucoma:'no', condition_cataracts:'yes' } };
+    const legacyDental = records.dental;
+    const legacyHash=hash({patientId:Number(patient.id),specialty:'dental',data:historicalDental,parent:null,reason:null});
+    await db.query('UPDATE clinical_sandbox_record SET data=?,request_hash=? WHERE id=? AND event_id=?',[JSON.stringify(historicalDental),legacyHash,legacyDental.id,event.id]);
+    await db.query('UPDATE clinical_sandbox_revision SET data=? WHERE record_id=? AND revision=1',[JSON.stringify(historicalDental),legacyDental.id]);
+    const [[createdKey]]=await db.query('SELECT idempotency_key FROM clinical_sandbox_record WHERE id=?',[legacyDental.id]);
+    const retry=expect(await call(createPath,clinician,'POST',{...draft('dental',historicalDental),idempotency_key:createdKey.idempotency_key}),200);
+    assert.equal(retry.record.id,legacyDental.id);
+    const editDental = data => ({revision:legacyDental.revision, data, synthetic_confirmed:true});
+    const changedHistory = {...activeDental,template_fields:{...activeDental.template_fields,condition_glaucoma:'yes'}};
+    expect(await call(recordPath(legacyDental),clinician,'PATCH',editDental(changedHistory)),400,'RETIRED_CLINICAL_FIELD');
+    records.dental=expect(await call(recordPath(legacyDental),clinician,'PATCH',editDental(activeDental)),200).record;
+    assert.deepEqual(records.dental.data,historicalDental);
+    dataBySpecialty.dental=historicalDental;
     const legacyData = { assessment: 'Fictional original v1 assessment', plan: 'Fictional original v1 plan' };
     const legacy = expect(await call(createPath, clinician, 'POST', draft('general', legacyData)), 201).record;
     expect(await call(recordPath(records.general), clinician, 'PATCH', { revision: 1, data: legacyData, synthetic_confirmed: true }), 409, 'CLINICAL_TEMPLATE_MISMATCH');
@@ -161,6 +185,11 @@ test('clinical templates v2: authenticated catalog, development DB roundtrips, i
     expect(await call(recordPath(legacy) + '/finalize', clinician, 'POST', { revision: legacy.revision, synthetic_confirmed: true, idempotency_key: `legacy_final_${suffix}` }), 200);
     assert.equal(nativeWrites.get(`final_${legacy.id}`).payload.schema_version, 1);
     const original = records.general;
+    const dentalAmendmentBody = data => ({ data, reason:'Fictional dental correction', synthetic_confirmed:true, idempotency_key:crypto.randomUUID() });
+    const dentalAmendmentPath=recordPath(records.dental)+'/amendments';
+    expect(await call(dentalAmendmentPath,clinician,'POST',dentalAmendmentBody(changedHistory)),400,'RETIRED_CLINICAL_FIELD');
+    const amendedDental=expect(await call(dentalAmendmentPath,clinician,'POST',dentalAmendmentBody(activeDental)),201).record;
+    assert.deepEqual(amendedDental.data,historicalDental);
     expect(await call(recordPath(original) + '/amendments', clinician, 'POST', { data: legacyData, reason: 'Fictional correction', synthetic_confirmed: true, idempotency_key: `bad_amendment_${suffix}` }), 409, 'CLINICAL_TEMPLATE_MISMATCH');
     const amendmentData = { ...updatedData, template_fields: { ...updatedData.template_fields, soap_plan: 'Fictional corrected v2 plan' } };
     const amendment = expect(await call(recordPath(original) + '/amendments', clinician, 'POST', { data: amendmentData, reason: 'Fictional correction', synthetic_confirmed: true, idempotency_key: `amendment_${suffix}` }), 201).record;

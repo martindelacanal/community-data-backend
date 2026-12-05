@@ -6644,7 +6644,8 @@
                   "es": "Desconocido"
                 }
               ],
-              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request"
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request",
+              "retired": true
             },
             {
               "key": "condition_cataracts",
@@ -6668,7 +6669,8 @@
                   "es": "Desconocido"
                 }
               ],
-              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request"
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request",
+              "retired": true
             },
             {
               "key": "condition_other",
@@ -6783,37 +6785,112 @@
               "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request"
             },
             {
+              "key": "dental_extractions_performed",
+              "en": "Did the patient receive any extractions during this event?",
+              "es": "¿Se le realizó alguna extracción durante este evento?",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request"
+            },
+            {
               "key": "dental_extractions_count",
-              "en": "Extraction procedures completed for this patient during the event",
-              "es": "Extracciones realizadas a esta persona durante el evento",
+              "en": "Number of extractions during this event",
+              "es": "Cantidad de extracciones durante este evento",
               "type": "number",
               "min": 0,
               "max": 999,
               "step": 1,
               "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request",
-              "integer": true
+              "integer": true,
+              "procedureStatusKey": "dental_extractions_performed"
+            },
+            {
+              "key": "dental_fillings_performed",
+              "en": "Did the patient receive any fillings during this event?",
+              "es": "¿Se le realizó alguna obturación durante este evento?",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request"
             },
             {
               "key": "dental_fillings_count",
-              "en": "Filling procedures completed for this patient during the event",
-              "es": "Obturaciones realizadas a esta persona durante el evento",
+              "en": "Number of fillings during this event",
+              "es": "Cantidad de obturaciones durante este evento",
               "type": "number",
               "min": 0,
               "max": 999,
               "step": 1,
               "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request",
-              "integer": true
+              "integer": true,
+              "procedureStatusKey": "dental_fillings_performed"
+            },
+            {
+              "key": "dental_xrays_performed",
+              "en": "Did the patient have any dental X-rays taken during this event?",
+              "es": "¿Se le tomó alguna radiografía dental durante este evento?",
+              "type": "select",
+              "options": [
+                {
+                  "value": "yes",
+                  "en": "Yes",
+                  "es": "Sí"
+                },
+                {
+                  "value": "no",
+                  "en": "No",
+                  "es": "No"
+                },
+                {
+                  "value": "unknown",
+                  "en": "Unknown",
+                  "es": "Desconocido"
+                }
+              ],
+              "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request"
             },
             {
               "key": "dental_xrays_count",
-              "en": "Dental X-rays taken for this patient during the event",
-              "es": "Radiografías dentales tomadas a esta persona durante el evento",
+              "en": "Number of dental X-rays during this event",
+              "es": "Cantidad de radiografías dentales durante este evento",
               "type": "number",
               "min": 0,
               "max": 999,
               "step": 1,
               "source": "MMW Banning Clinic Community Health Report, District 5 (August 2026), and clinic reporting request",
-              "integer": true
+              "integer": true,
+              "procedureStatusKey": "dental_xrays_performed"
             }
           ]
         }

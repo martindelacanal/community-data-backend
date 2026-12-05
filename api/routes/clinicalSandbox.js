@@ -98,7 +98,7 @@ function createClinicalSandboxRouter(options = {}) {
     res.json({enabled:enabled(),mode:'synthetic',real_data_enabled:false,openemr:{configured:adapter.configured(),available},attachments:{max_bytes:5*1024*1024,allowed_types:scannerHealthy?['image/png','image/jpeg','application/pdf']:[],scanner_available:scannerHealthy,pdf_available:scannerHealthy}});
   }));
   router.use((req,res,next)=>enabled()?next():next(new v.ClinicalError('CLINICAL_SANDBOX_DISABLED',503)));
-  router.get('/templates',wrap(async(req,res)=>res.json(clinicalTemplates.catalog)));
+  router.get('/templates',wrap(async(req,res)=>res.json(clinicalTemplates.publicCatalog)));
   router.put('/events/:eventId/reports/optometry/operations',wrap(async(req,res)=>{
     const actor = req.clinicalActor;
     const eventId = req.params.eventId;
@@ -286,15 +286,19 @@ function createClinicalSandboxRouter(options = {}) {
     const actor=req.clinicalActor,body=req.body;v.synthetic(body);const eventId=req.params.eventId;
     const specialty=parent?parent.specialty:body.specialty,patientId=parent?parent.patient_id:req.params.patientId;
     await access(eventId,actor,specialty,'draft');await patientFor(eventId,patientId,actor);
-    const data=v.clinicalData(specialty,body.data),key=v.idempotency(body.idempotency_key),reason=parent?v.text(body.reason,1000,true):null;
-    if(parent&&!clinicalTemplates.sameTemplate(json(parent.data),data))v.fail('CLINICAL_TEMPLATE_MISMATCH',409);
-    const requestHash=v.hash({patientId:Number(patientId),specialty,data,parent:parent?.id||null,reason});
+    const key=v.idempotency(body.idempotency_key),reason=parent?v.text(body.reason,1000,true):null;
+    const hashRequest=data=>v.hash({patientId:Number(patientId),specialty,data,parent:parent?.id||null,reason});
     let created=false;
     const result=await transaction(async c=>{
       // Serialize creation per synthetic event so simultaneous retries cannot race on a missing idempotency row.
       await c.query('SELECT id FROM clinical_sandbox_event WHERE id=? FOR UPDATE',[eventId]);
       await patientFor(eventId,patientId,actor,c,true);
       const [[existing]]=await c.query('SELECT * FROM clinical_sandbox_record WHERE event_id=? AND recorded_by=? AND idempotency_key=? FOR UPDATE',[eventId,actor.id,key]);
+      // A creation acknowledged before fields were retired may still be replayed verbatim.
+      if(existing && existing.request_hash===hashRequest(v.clinicalData(specialty,body.data)))return shapeRecord(existing,c);
+      const data=v.clinicalDataForWrite(specialty,body.data,parent && json(parent.data));
+      if(parent&&!clinicalTemplates.sameTemplate(json(parent.data),data))v.fail('CLINICAL_TEMPLATE_MISMATCH',409);
+      const requestHash=hashRequest(data);
       if(existing){if(existing.request_hash!==requestHash)v.fail('IDEMPOTENCY_CONFLICT',409);return shapeRecord(existing,c);}
       const id=crypto.randomUUID();await c.query('INSERT INTO clinical_sandbox_record(id,event_id,patient_id,specialty,data,recorded_by,supersedes_record_id,amendment_reason,idempotency_key,request_hash) VALUES(?,?,?,?,?,?,?,?,?,?)',[id,eventId,patientId,specialty,JSON.stringify(data),actor.id,parent?.id||null,reason,key,requestHash]);
       await audit(actor,eventId,parent?'record.amendment.create':'record.create',id,1,c);created=true;
@@ -307,7 +311,7 @@ function createClinicalSandboxRouter(options = {}) {
   router.patch('/events/:eventId/records/:recordId',wrap(async(req,res)=>{
     v.synthetic(req.body);const actor=req.clinicalActor;
     const record=await transaction(async c=>{const r=await recordFor(req.params.eventId,req.params.recordId,actor,'draft',c,true);if(r.status!=='draft')v.fail('FINAL_RECORD_IMMUTABLE',409);if(r.finalize_key)v.fail('FINALIZATION_PENDING_RETRY',409);if(req.body.revision!==r.revision)v.fail('REVISION_CONFLICT',409);
-      const data=v.clinicalData(r.specialty,req.body.data);if(!clinicalTemplates.sameTemplate(json(r.data),data))v.fail('CLINICAL_TEMPLATE_MISMATCH',409);await c.query("UPDATE clinical_sandbox_record SET data=?,revision=revision+1,updated_at=CURRENT_TIMESTAMP(3),sync_status='pending' WHERE id=?",[JSON.stringify(data),r.id]);await audit(actor,r.event_id,'record.update',r.id,r.revision+1,c);const [[next]]=await c.query('SELECT * FROM clinical_sandbox_record WHERE id=?',[r.id]);await snapshot(c,next,actor,'draft.update');return shapeRecord(next,c);});res.json({record});
+      const data=v.clinicalDataForWrite(r.specialty,req.body.data,json(r.data));if(!clinicalTemplates.sameTemplate(json(r.data),data))v.fail('CLINICAL_TEMPLATE_MISMATCH',409);await c.query("UPDATE clinical_sandbox_record SET data=?,revision=revision+1,updated_at=CURRENT_TIMESTAMP(3),sync_status='pending' WHERE id=?",[JSON.stringify(data),r.id]);await audit(actor,r.event_id,'record.update',r.id,r.revision+1,c);const [[next]]=await c.query('SELECT * FROM clinical_sandbox_record WHERE id=?',[r.id]);await snapshot(c,next,actor,'draft.update');return shapeRecord(next,c);});res.json({record});
   }));
   router.post('/events/:eventId/records/:recordId/finalize',wrap(async(req,res)=>{
     v.synthetic(req.body);const actor=req.clinicalActor,key=v.idempotency(req.body.idempotency_key);

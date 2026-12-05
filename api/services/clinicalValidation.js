@@ -94,7 +94,7 @@ function templateData(specialty, input) {
     if(!Array.isArray(input.not_assessed)||input.not_assessed.length>50||new Set(input.not_assessed).size!==input.not_assessed.length)fail('INVALID_NOT_ASSESSED');
     const sections=new Set(template.sections.map(section=>section.id));
     result.not_assessed=input.not_assessed.map(key=>{if(!sections.has(key))fail('INVALID_NOT_ASSESSED');return key;});
-    for(const section of template.sections)if(result.not_assessed.includes(section.id)&&section.fields.some(field=>answers[field.key]!==undefined&&answers[field.key]!==null&&answers[field.key]!==''))fail('INVALID_NOT_ASSESSED');
+    for(const section of template.sections)if(result.not_assessed.includes(section.id)&&section.fields.some(field=>!field.retired&&answers[field.key]!==undefined&&answers[field.key]!==null&&answers[field.key]!==''))fail('INVALID_NOT_ASSESSED');
   }
   if(template.tooth_chart){
     // Preserve the existing explicit numbering rules and pediatric tooth support.
@@ -104,6 +104,31 @@ function templateData(specialty, input) {
   }
   if(Buffer.byteLength(JSON.stringify(result),'utf8')>64*1024)fail('CLINICAL_RECORD_TOO_LARGE',413);
   return result;
+}
+function clinicalDataForWrite(specialty, input, previous) {
+  const template = templates.templateFor(specialty, input);
+  if (!template || specialty !== 'dental') return clinicalData(specialty, input);
+  const definitions = templates.fields(template);
+  keys(input.template_fields, definitions.map(field => field.key));
+  const answers = { ...input.template_fields };
+  const historical = previous?.template_id === template.id ? previous.template_fields : {};
+  for (const field of definitions) {
+    if (!field.retired) continue;
+    const key = field.key;
+    const supplied = answers[key];
+    if (supplied != null && supplied !== '' && supplied !== historical?.[key]) fail('RETIRED_CLINICAL_FIELD');
+    if (Object.hasOwn(historical || {}, key)) answers[key] = historical[key];
+    else delete answers[key];
+  }
+  const data = clinicalData(specialty, { ...input, template_fields: answers });
+  for (const field of definitions) {
+    if (!field.procedureStatusKey) continue;
+    const count = data.template_fields[field.key];
+    const status = data.template_fields[field.procedureStatusKey];
+    if (count == null || status == null) continue;
+    if (status === 'unknown' || (status === 'yes' && count === 0) || (status === 'no' && count > 0)) fail();
+  }
+  return data;
 }
 function idempotency(value) { if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(value)) fail('INVALID_IDEMPOTENCY_KEY'); return value; }
 function synthetic(body) {
@@ -155,4 +180,4 @@ async function validateAttachment(file, options = {}) {
   if (buffer.length > 5*1024*1024) fail('ATTACHMENT_TOO_LARGE',413);
   return {buffer,mime_type:mime,filename:`synthetic-attachment.${ext}`,size_bytes:buffer.length,sha256:hash(buffer)};
 }
-module.exports = { SPECIALTIES, ClinicalError, fail, text, date, keys, number, choice, clinicalData, idempotency, synthetic, hash, newPatient, validateAttachment };
+module.exports = { SPECIALTIES, ClinicalError, fail, text, date, keys, number, choice, clinicalData, clinicalDataForWrite, idempotency, synthetic, hash, newPatient, validateAttachment };

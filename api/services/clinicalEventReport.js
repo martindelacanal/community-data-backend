@@ -9,6 +9,11 @@ const SCREENINGS = [
   ['screen_abnormal_spo2', 'Oxygen saturation', 'Saturación de oxígeno']
 ];
 const hasAnswer = value => value !== undefined && value !== null && value !== '';
+const DENTAL_PROCEDURES = [
+  {status:'dental_extractions_performed', count:'dental_extractions_count', en:'Extractions', es:'Extracciones', unit:'procedures'},
+  {status:'dental_fillings_performed', count:'dental_fillings_count', en:'Fillings', es:'Obturaciones', unit:'procedures'},
+  {status:'dental_xrays_performed', count:'dental_xrays_count', en:'Dental X-rays', es:'Radiografías dentales', unit:'images'}
+];
 
 function demographicAge(birth, start) {
   if (!birth || !start || birth > start) return null;
@@ -60,6 +65,13 @@ function collectPatients(rows, specialty) {
     }
     // Keep the ZIP selection and its associated detail from the same form.
     if (hasAnswer(fields?.report_zip)) target.report_zip_other = fields.report_zip_other;
+    // Each procedure response is one event-to-date observation, with an optional count.
+    if (stand && specialty === 'dental') for (const {status, count} of DENTAL_PROCEDURES) {
+      if (hasAnswer(fields?.[status]) || hasAnswer(fields?.[count])) {
+        target[status] = fields[status];
+        target[count] = fields[count];
+      }
+    }
   }
   return [...patients.values()].filter(patient => patient.seen);
 }
@@ -130,8 +142,10 @@ function buildEventReport(event, specialty, rows, includeClearance) {
   const diagnoses=[
     [dental?'dental_diabetes':'condition_diabetes','Diabetes','Diabetes'],
     [dental?'dental_hypertension':'condition_hypertension','Hypertension','Hipertensión'],
-    ['condition_glaucoma','Glaucoma','Glaucoma'],['condition_cataracts','Cataracts','Cataratas'],
-    ...(!dental ? [['condition_retinal','Retinal disease','Patología de retina']] : []),
+    ...(!dental ? [
+      ['condition_glaucoma','Glaucoma','Glaucoma'],['condition_cataracts','Cataracts','Cataratas'],
+      ['condition_retinal','Retinal disease','Patología de retina']
+    ] : []),
     ['condition_other','Other documented condition','Otra afección documentada']
   ];
   const condition=(p,key)=>key==='condition_other' && !hasAnswer(p.stand[key]) && String(p.stand.condition_other_detail || '').trim() ? 'yes' : p.stand[key];
@@ -145,13 +159,18 @@ function buildEventReport(event, specialty, rows, includeClearance) {
       ['dental_general_treatment','General dental treatment','Tratamiento dental general'],
       ['dental_not_treated','No on-site treatment (declined or referred)','Sin tratamiento en el lugar (rechazo o derivación)']
     ]) metric(services,en,es,p=>yes(p.stand[key]));
-    for (const [key,en,es,unit] of [
-      ['dental_extractions_count','Extractions','Extracciones','procedures'],
-      ['dental_fillings_count','Fillings','Obturaciones','procedures'],
-      ['dental_xrays_count','Dental X-rays','Radiografías dentales','images']
-    ]) {
-      metric(services,'Patients · '+en,'Pacientes · '+es,p=>{const n=quantity(p.stand[key]);return n===undefined?undefined:n>0;});
-      metric(services,en,es,p=>quantity(p.stand[key]),unit);
+    for (const {status, count, en, es, unit} of DENTAL_PROCEDURES) {
+      function outcome(patient) {
+        const recorded = patient.stand[status];
+        if (hasAnswer(recorded)) return recorded;
+        const n = quantity(patient.stand[count]);
+        if (n !== undefined) return n > 0 ? 'yes' : 'no';
+      }
+      metric(services,'Patients · '+en,'Pacientes · '+es,p=>yes(outcome(p)));
+      metric(services,en+' · No',es+' · No',p=>categoric(outcome(p),'no'));
+      metric(services,en+' · Unknown',es+' · Desconocido',p=>{const answer=outcome(p);return answer===undefined?undefined:answer==='unknown';});
+      metric(services,en+' · Not recorded',es+' · Sin registrar',p=>outcome(p)===undefined);
+      metric(services,en,es,p=>quantity(p.stand[count]),unit);
     }
   } else {
     const exam=group('Previous eye examination','Examen de la vista anterior');

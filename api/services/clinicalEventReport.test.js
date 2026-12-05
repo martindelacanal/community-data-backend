@@ -31,6 +31,32 @@ test('dental report counts distinct people and event cumulative procedure counts
   const limited=buildEventReport(event,'dental',rows,false);
   assert.equal(measure(limited,'Abnormal screening results','Any abnormal screening result').known,0);
 });
+test('dental procedure status, legacy quantities and historical eye conditions use separate sources',()=>{
+  const rows = [
+    record(1,'dental',{dental_extractions_count:4,dental_xrays_count:1,condition_glaucoma:'yes',condition_cataracts:'yes'}),
+    record(1,'dental',{dental_extractions_performed:'yes',dental_xrays_performed:'unknown'}),
+    record(2,'dental',{dental_extractions_count:2,dental_fillings_count:0}),
+    record(3,'dental',{dental_extractions_count:7}),
+    record(3,'dental',{dental_extractions_performed:'no',dental_fillings_performed:'no',dental_fillings_count:0}),
+    record(4,'dental',{dental_extractions_performed:'unknown',dental_xrays_performed:'yes'}),
+    record(4,'dental',{dental_xrays_count:3}),
+    record(5,'dental',{dental_fillings_performed:'yes',dental_fillings_count:2})
+  ];
+  const report=buildEventReport(event,'dental',rows,false);
+  const dental=name=>{const {count,known}=measure(report,'Dental services',name);return [count,known];};
+  assert.deepEqual(dental('Patients · Extractions'),[2,3]);
+  assert.deepEqual(dental('Extractions · No'),[1,3]);
+  assert.deepEqual(dental('Extractions · Unknown'),[1,4]);
+  assert.deepEqual(dental('Extractions · Not recorded'),[1,5]);
+  assert.deepEqual(dental('Extractions'),[2,1]);
+  assert.deepEqual(dental('Patients · Fillings'),[1,3]);
+  assert.deepEqual(dental('Fillings'),[2,3]);
+  assert.deepEqual(dental('Dental X-rays'),[3,1]);
+  const conditions='Reported or identified conditions';
+  assert.equal(measure(report,conditions,'Glaucoma'),undefined);
+  assert.equal(measure(report,conditions,'Cataracts'),undefined);
+  assert.equal(measure(report,conditions,'Any documented condition').known,0);
+});
 test('vision report uses recorded pairs and referral reasons separately from documented diagnoses',()=>{
   const rows=[
     record(1,'optometry',{vision_pairs_single:2,vision_pairs_progressive:0,vision_referred:'yes',condition_glaucoma:'yes',vision_referral_diabetes:'yes',vision_exam_history:'never',report_zip:'other',report_zip_other:'NAME!'}),
@@ -41,6 +67,8 @@ test('vision report uses recorded pairs and referral reasons separately from doc
   assert.equal(measure(report,'Vision services','Total documented pairs ordered').count,2);
   assert.equal(measure(report,'Vision services','Referred for continued care').count,1);
   assert.equal(measure(report,'Recorded reasons for referral','Glaucoma').known,0);
+  assert.equal(measure(report,'Reported or identified conditions','Glaucoma').count,1);
+  assert.equal(measure(report,'Reported or identified conditions','Cataracts').known,0);
   assert.equal(measure(report,'Recorded reasons for referral','Diabetes').count,1);
   assert.equal(measure(report,'Previous eye examination','Never had an exam').count,1);
   assert.equal(measure(report,'Age at event start','101+').count,1);
