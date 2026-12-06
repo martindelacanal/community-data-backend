@@ -56,6 +56,7 @@ const { medicalServiceRequiredSql, medicalServiceCodes } = require('../utils/hea
 const { bookAppointments, readMedicalServiceCounts, fetchSlotsWithBooked, fetchReplacementSlots } = require('../services/healthEventAppointments');
 const { changeAppointment, AppointmentChangeError } = require('../services/healthEventAppointmentChange');
 const { adminReturnOptions } = require('../services/healthEventAppointmentReturn');
+const onsiteRegistration = require('../services/healthEventOnsiteRegistration');
 const { withLegacyMedicalQuestions, decodeLegacyMedicalAnswers } = require('../services/healthMedicalLegacyForm');
 const { VolunteerRegistrationError, volunteerApprovalStatus, requestVolunteerRegistration, reviewVolunteerRegistration } = require('../services/healthEventVolunteerRegistration');
 const { DEFAULT_HEALTH_PASSWORD } = require('../services/healthEventConfirmation');
@@ -236,7 +237,8 @@ function toSqlDateTimeString(value) {
   return String(value).replace('T', ' ').slice(0, 19);
 }
 
-function isRegistrationOpen(event) {
+function isRegistrationOpen(event, audience = 'beneficiary') {
+  if (audience === 'beneficiary' && event.beneficiary_registration_paused === 'Y') return false;
   const now = nowInTimezone(event.timezone);
   const opens = toSqlDateTimeString(event.registration_opens_at);
   const closes = toSqlDateTimeString(event.registration_closes_at);
@@ -271,7 +273,16 @@ async function getEventById(id) {
   return rows.length ? rows[0] : null;
 }
 
-function publicEventShape(event) {
+// Recheck the gate inside the write transaction. A form opened before a pause
+// must not create an account or enrollment after the operator closes intake.
+async function lockParticipantIntake(db, eventId) {
+  const [[event]] = await db.query(
+    `SELECT enabled, timezone, end_date, registration_opens_at, registration_closes_at, beneficiary_registration_paused
+       FROM health_event WHERE id = ? LOCK IN SHARE MODE`, [eventId]);
+  return event;
+}
+
+function publicEventShape(event, audience = 'beneficiary') {
   return {
     id: event.id,
     slug: event.slug,
@@ -289,7 +300,9 @@ function publicEventShape(event) {
     start_time: event.start_time,
     end_time: event.end_time,
     timezone: event.timezone,
-    registration_open: isRegistrationOpen(event),
+    registration_open: isRegistrationOpen(event, audience),
+    beneficiary_registration_paused: event.beneficiary_registration_paused === 'Y',
+    volunteer_registration_open: isRegistrationOpen(event, 'volunteer'),
     event_ended: hasEventEnded(event),
     registration_opens_at: toSqlDateTimeString(event.registration_opens_at),
     registration_closes_at: toSqlDateTimeString(event.registration_closes_at)
@@ -856,18 +869,19 @@ router.get('/health-events/landing/:slug', async (req, res) => {
 });
 
 router.get('/health-events/:slug/forms', async (req, res) => {
+  res.set('Cache-Control', 'no-store');
   try {
     const audience = req.query.audience === 'volunteer' ? 'volunteer' : 'beneficiary';
     const event = await getEventBySlug(String(req.params.slug).toLowerCase());
     if (!event || event.enabled !== 'Y') {
       return res.status(404).json({ error: 'NOT_FOUND' });
     }
-    const open = isRegistrationOpen(event);
+    const open = isRegistrationOpen(event, audience);
     const forms = open ? await fetchForms(event.id, audience) : [];
     const slots = open && audience === 'beneficiary' ? await fetchSlotsWithBooked(mysqlConnection.promise(), event.id) : [];
     const displayForms = audience === 'beneficiary' && req.query.medical_service_picker !== 'inline'
       ? withLegacyMedicalQuestions(forms, slots) : forms;
-    res.status(200).json({ event: publicEventShape(event), forms: displayForms, slots });
+    res.status(200).json({ event: publicEventShape(event, audience), forms: displayForms, slots });
   } catch (error) {
     logger.error('GET /health-events/:slug/forms error: ' + error.message);
     res.status(500).json({ error: 'INTERNAL', message: 'Internal server error' });
@@ -965,6 +979,11 @@ router.post('/health-events/:slug/register', async (req, res) => {
     connection = await mysqlConnection.promise().getConnection();
     if (!useOwnAccount) identityLock = await lockParticipantIdentity(connection, account);
     await connection.beginTransaction();
+    const intake = await lockParticipantIntake(connection, event.id);
+    if (!intake || !isRegistrationOpen(intake)) {
+      await connection.rollback();
+      return res.status(410).json({ error: 'REGISTRATION_CLOSED' });
+    }
     if (!useOwnAccount && await findDuplicateParticipant(connection, account)) {
       await connection.rollback();
       return res.status(409).json({ error: 'PARTICIPANT_EXISTS' });
@@ -1100,7 +1119,7 @@ router.post('/health-events/:slug/register/volunteer', async (req, res) => {
     if (hasEventEnded(event)) {
       return res.status(410).json({ error: 'EVENT_ENDED' });
     }
-    if (!isRegistrationOpen(event)) {
+    if (!isRegistrationOpen(event, 'volunteer')) {
       return res.status(410).json({
         error: 'REGISTRATION_CLOSED',
         registration_closes_at: toSqlDateTimeString(event.registration_closes_at)
@@ -1497,6 +1516,11 @@ router.post('/health-events/:eventId(\\d+)/self-register', verifyToken, requireB
     }
     connection = await mysqlConnection.promise().getConnection();
     await connection.beginTransaction();
+    const intake = await lockParticipantIntake(connection, eventId);
+    if (!intake || !isRegistrationOpen(intake)) {
+      await connection.rollback();
+      return res.status(410).json({ error: 'REGISTRATION_CLOSED' });
+    }
     const registration = await saveParticipantRegistration(connection, eventId, req.currentUser.id);
     await connection.commit();
     if (!registration.already_registered) dispatchRegistrationEmails(event, registration.registration_id, 'beneficiary');
@@ -1595,7 +1619,7 @@ router.get('/health-events/volunteer/context', verifyToken, requireVolunteer, as
       events: events.map(event => {
         const today = nowInTimezone(event.timezone).slice(0, 10);
         return {
-          ...publicEventShape(event),
+          ...publicEventShape(event, 'volunteer'),
           active: today >= toSqlDateString(event.start_date) && today <= toSqlDateString(event.end_date),
           stands: stands.filter(s => s.health_event_id === event.id).map(s => ({
             id: s.id,
@@ -1848,6 +1872,11 @@ router.post('/health-events/scan', verifyToken, requireVolunteer, async (req, re
     const preExistingRegistration = !!registration;
     if (!registration) {
       if (stand.is_entry === 'Y' && !wristbandIdentity && !eventCheckout) {
+        const intake = await lockParticipantIntake(connection, eventId);
+        if (intake?.beneficiary_registration_paused === 'Y') {
+          await connection.rollback();
+          return res.status(409).json({ error: 'ONSITE_REGISTRATION_REQUIRED' });
+        }
         const [regInsert] = await connection.query(
           'INSERT INTO health_event_registration(health_event_id, user_id, registration_role, source, submitted_at) \
            VALUES (?,?,?,?,NOW())', [eventId, scannedUserId, 'beneficiary', 'walkin']);
@@ -2361,6 +2390,28 @@ function wristbandFailure(res, error, operation) {
   return res.status(500).json({ error: 'INTERNAL', message: 'Internal server error' });
 }
 
+function onsiteDesk(handler) {
+  return async (req, res) => {
+    res.set('Cache-Control', 'private, no-store');
+    try {
+      const event = await authorizeWristbandDesk(req, res);
+      if (!event) return;
+      res.json(await handler(mysqlConnection.promise(), req, event.id));
+    } catch (error) {
+      if (error instanceof onsiteRegistration.OnsiteError) return res.status(error.status).json({ error: error.code });
+      logger.error('Health Events onsite registration error: ' + (error.code || 'INTERNAL'));
+      res.status(500).json({ error: 'INTERNAL' });
+    }
+  };
+}
+
+router.get('/health-events/:id(\\d+)/onsite-options', verifyToken, requireVolunteer, onsiteDesk(
+  (pool, req, eventId) => onsiteRegistration.options(pool, req.currentUser, eventId)));
+router.post('/health-events/:id(\\d+)/onsite-lookup', verifyToken, requireVolunteer, onsiteDesk(
+  (pool, req, eventId) => onsiteRegistration.lookup(pool, req.currentUser, eventId, req.body)));
+router.post('/health-events/:id(\\d+)/onsite-registration', verifyToken, requireVolunteer, onsiteDesk(
+  (pool, req, eventId) => onsiteRegistration.book(pool, req.currentUser, eventId, req.body, createHealthEventUser)));
+
 router.get('/health-events/:id(\\d+)/wristbands', verifyToken, requireVolunteer, async (req, res) => {
   try {
     const event = await authorizeWristbandDesk(req, res);
@@ -2578,12 +2629,28 @@ router.put('/health-events/:id(\\d+)/registrants/:userId(\\d+)/reset-password', 
 // ADMIN ENDPOINTS
 // =====================================================================
 
+router.put('/health-events/:id(\\d+)/participant-intake', verifyToken, requireAdmin, async (req, res) => {
+  if (typeof req.body?.paused !== 'boolean') return res.status(400).json({ error: 'INVALID_DATA' });
+  try {
+    const [result] = await mysqlConnection.promise().query(
+      `UPDATE health_event e JOIN user u ON u.id = ? JOIN role r ON r.id = u.role_id
+          SET e.beneficiary_registration_paused = ?
+        WHERE e.id = ? AND u.enabled = 'Y' AND u.deleted = 'N' AND r.name IN ('admin','opsmanager')`,
+      [req.currentUser.id, req.body.paused ? 'Y' : 'N', Number(req.params.id)]);
+    if (!result.affectedRows) return res.status(404).json({ error: 'NOT_FOUND' });
+    res.json({ beneficiary_registration_paused: req.body.paused });
+  } catch (error) {
+    logger.error('Update clinic participant intake: ' + (error.code || error.name));
+    res.status(500).json({ error: 'INTERNAL' });
+  }
+});
+
 router.get('/health-events', verifyToken, requireAdmin, async (req, res) => {
   try {
     const [events] = await mysqlConnection.promise().query(
       `SELECT he.id, he.slug, he.name_en, he.name_es, he.location_id, he.client_id,
               he.start_date, he.end_date, he.start_time, he.end_time, he.enabled,
-              he.registration_opens_at, he.registration_closes_at, he.timezone,
+              he.registration_opens_at, he.registration_closes_at, he.beneficiary_registration_paused, he.timezone,
               l.organization, l.community_city,
               (SELECT COUNT(*) FROM health_event_registration r
                 WHERE r.health_event_id = he.id AND r.registration_role = 'beneficiary' AND r.status = 'registered') AS beneficiary_count,

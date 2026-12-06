@@ -95,7 +95,7 @@ async function accessReservation(pool, claims, { cancel, eventEnded, registratio
       throw new ReservationError('INVALID_RESERVATION', 404);
     }
     const [[event]] = await db.query(
-      `SELECT e.name_en, e.name_es, e.slug, e.enabled, e.registration_opens_at, e.registration_closes_at,
+      `SELECT e.name_en, e.name_es, e.slug, e.enabled, e.registration_opens_at, e.registration_closes_at, e.beneficiary_registration_paused,
               DATE_FORMAT(e.start_date, '%Y-%m-%d') AS start_date,
               DATE_FORMAT(e.end_date, '%Y-%m-%d') AS end_date, e.timezone, l.address, u.firstname
          FROM health_event e JOIN location l ON l.id = e.location_id
@@ -128,7 +128,7 @@ async function accessReservation(pool, claims, { cancel, eventEnded, registratio
     const canChange = canCancel && schedule.appointments.length > 0;
     const slots = canChange ? await fetchReplacementSlots(db, registration.health_event_id, event, schedule.appointments) : [];
     await db.commit();
-    const { firstname, enabled, slug, registration_opens_at, registration_closes_at, ...publicEvent } = event;
+    const { firstname, enabled, slug, registration_opens_at, registration_closes_at, beneficiary_registration_paused, ...publicEvent } = event;
     if (registration.status === 'cancelled' && registrationOpen?.(event)) {
       publicEvent.registration_url = 'https://bienestarcommunity.org/register/health/' + encodeURIComponent(slug);
     }
