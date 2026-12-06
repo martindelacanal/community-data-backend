@@ -1,5 +1,8 @@
 'use strict';
 
+const { normalizeName } = require('../utils/participantIdentity');
+const { toSqlDateString } = require('./healthEventPublicHome');
+
 class VolunteerRegistrationError extends Error {
   constructor(code, status) { super(code); this.code = code; this.status = status; }
 }
@@ -8,6 +11,27 @@ function volunteerApprovalStatus(status) {
   if (status === 'registered') return 'approved';
   if (status === 'pending' || status === 'pending_activation') return 'pending';
   return 'rejected';
+}
+
+async function findInternalVolunteer(db, email, { firstName, lastName, dateOfBirth }) {
+  const [[user]] = await db.query(`SELECT id, firstname, lastname, date_of_birth, role_id, enabled, deleted
+    FROM user WHERE email = ? LIMIT 1 FOR UPDATE`, [email]);
+  if (user) {
+    if (user.deleted !== 'N') throw new VolunteerRegistrationError('ACCOUNT_DISABLED', 409);
+    if (user.role_id !== 11) throw new VolunteerRegistrationError('ACCOUNT_ROLE_CONFLICT', 409);
+    if (normalizeName(firstName) !== normalizeName(user.firstname) ||
+        (lastName && user.lastname && normalizeName(lastName) !== normalizeName(user.lastname)) ||
+        (dateOfBirth && user.date_of_birth && dateOfBirth !== toSqlDateString(user.date_of_birth))) {
+      throw new VolunteerRegistrationError('IDENTITY_MISMATCH', 409);
+    }
+  } else if (lastName && dateOfBirth) {
+    // Another primary role can legitimately have its own volunteer login.
+    const [others] = await db.query(`SELECT firstname, lastname FROM user WHERE role_id = 11 AND deleted = 'N'
+      AND date_of_birth = ?`, [dateOfBirth]);
+    if (others.some(other => normalizeName(firstName) === normalizeName(other.firstname) &&
+      normalizeName(lastName) === normalizeName(other.lastname))) throw new VolunteerRegistrationError('DUPLICATE_IDENTITY', 409);
+  }
+  return user;
 }
 
 // Both operations run inside the caller's transaction and lock the user first.
@@ -60,4 +84,4 @@ async function reviewVolunteerRegistration(db, eventId, userId, approve) {
   return target;
 }
 
-module.exports = { VolunteerRegistrationError, volunteerApprovalStatus, requestVolunteerRegistration, reviewVolunteerRegistration };
+module.exports = { VolunteerRegistrationError, volunteerApprovalStatus, findInternalVolunteer, requestVolunteerRegistration, reviewVolunteerRegistration };

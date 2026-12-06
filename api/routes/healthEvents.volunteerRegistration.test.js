@@ -15,23 +15,33 @@ test('volunteers apply for another clinic with their own login and staff review 
       username TEXT UNIQUE, client_id, firstname, lastname, date_of_birth, phone, zipcode, first_location_id, location_id,
       household_size, language, legal_consent_accepted, legal_consent_accepted_at, legal_consent_version, reset_password);
     CREATE TABLE role(id INTEGER PRIMARY KEY, name TEXT);
+    CREATE TABLE health_event(id INTEGER PRIMARY KEY, enabled TEXT DEFAULT 'Y', timezone TEXT DEFAULT 'America/Los_Angeles',
+      end_date TEXT DEFAULT '2099-01-01', registration_opens_at TEXT, registration_closes_at TEXT,
+      beneficiary_registration_paused TEXT DEFAULT 'N');
+    INSERT INTO health_event(id) VALUES (1),(2),(3),(4),(5),(6);
+    UPDATE health_event SET registration_closes_at = '2000-01-01 00:00:00' WHERE id IN (5,6);
     CREATE TABLE health_event_registration(id INTEGER PRIMARY KEY, health_event_id INTEGER, user_id INTEGER,
       registration_role TEXT, status TEXT, contact_email TEXT, source TEXT, submitted_at TEXT,
       UNIQUE(health_event_id,user_id,registration_role));
     CREATE TABLE volunteer_privacy_consent(user_id, volunteer_id, registration_id, document_version, document_path,
       full_name, participant_role, email, device_model, accepted_at);
-    INSERT INTO role VALUES (1,'admin'),(11,'eventvolunteer');
+    INSERT INTO role VALUES (1,'admin'),(4,'delivery'),(11,'eventvolunteer');
     INSERT INTO user(id,email,role_id,enabled,deleted,password) VALUES (1,'manager@example.test',1,'Y','N','manager'),(2,'returning@example.test',11,'Y','N','original'),
       (3,'new@example.test',11,'N','N','initial'),(4,'other@example.test',11,'Y','N','other');
     INSERT INTO health_event_registration VALUES (1,1,2,'volunteer','registered','returning@example.test','web',NULL),
       (2,2,3,'volunteer','pending_activation','new@example.test','web',NULL);
   `);
+  db.function('GET_LOCK', { varargs: true }, () => 1);
+  db.function('RELEASE_LOCK', { varargs: true }, () => 1);
   // Exercise the real SQL predicates and transactions in an isolated database.
   // SQLite serializes writers at database level and has no per-row lock syntax.
   const connection = {
     async query(sql, params = []) {
       if (sql.includes('WHERE he.slug = ?') || sql.includes('WHERE he.id = ?')) {
-        return [[{ id: Number(params[0]), location_id: 1, enabled: 'Y', timezone: 'America/Los_Angeles', end_date: '2099-01-01' }]];
+        const event = db.prepare('SELECT * FROM health_event WHERE id=?').get(Number(params[0]));
+        // Event 6 was still open at the preliminary read, then closed before the write.
+        if (event?.id === 6) event.registration_closes_at = null;
+        return [event ? [{ ...event, location_id: 1 }] : []];
       }
       if (/FROM (?:health_event_form f|health_event_notification_recipient|client_location)/.test(sql)) return [[]];
       const stmt = db.prepare(sql.replace(/ FOR UPDATE| LOCK IN SHARE MODE/g, '').replace(/NOW\(\d*\)/g, 'CURRENT_TIMESTAMP'));
@@ -144,4 +154,40 @@ test('volunteers apply for another clinic with their own login and staff review 
   assert.equal((await decide(1, 2, 'approve')).body.error, 'ACCOUNT_DISABLED');
   assert.equal(status(4, 2), 'pending');
   assert.equal(db.prepare('SELECT enabled FROM user WHERE id=2').get().enabled, 'N');
+
+  await t.test('internal registrations use a dedicated volunteer login and respect an existing approval decision', async () => {
+    const internal = (fields, auth = manager) => request('POST', '/5/volunteers', auth, fields);
+    const person = { firstName: 'Robin', lastName: 'Clinic', dateOfBirth: '1981-02-03', email: 'staff@example.test' };
+    db.prepare(`INSERT INTO user(email,role_id,enabled,password,firstname,lastname,date_of_birth)
+      VALUES ('delivery@example.test',4,'Y','delivery-original','Robin','Clinic','1981-02-03')`).run();
+    assert.equal((await apply(5)).body.error, 'REGISTRATION_CLOSED');
+    assert.equal((await apply(6)).body.error, 'REGISTRATION_CLOSED');
+    assert.equal((await internal(person, volunteer)).status, 403);
+    assert.equal((await internal(person, token(2, 'admin'))).status, 403);
+    assert.equal((await internal({ ...person, email: 'delivery@example.test' })).body.error, 'ACCOUNT_ROLE_CONFLICT');
+    const fresh = await internal(person);
+    assert.equal(fresh.status, 200);
+    assert.equal(fresh.body.approval_status, 'approved');
+    assert.equal(fresh.body.already_registered, false);
+    assert.ok(fresh.body.credentials?.username);
+    assert.deepEqual({ ...db.prepare("SELECT role_id,password FROM user WHERE email='delivery@example.test'").get() },
+      { role_id: 4, password: 'delivery-original' });
+    const again = await internal(person);
+    assert.deepEqual(again.body, { ...fresh.body, credentials: null, already_registered: true });
+    assert.equal((await internal({ ...person, firstName: 'Other' })).body.error, 'IDENTITY_MISMATCH');
+    assert.equal((await internal({ ...person, email: 'different@example.test' })).body.error, 'DUPLICATE_IDENTITY');
+    const anotherClinic = await request('POST', '/6/volunteers', manager, person);
+    assert.equal(anotherClinic.body.user_id, fresh.body.user_id);
+    assert.equal(anotherClinic.body.credentials, null);
+    assert.equal(anotherClinic.body.already_registered, false);
+    db.prepare("UPDATE health_event_registration SET status='pending' WHERE id=?").run(fresh.body.registration_id);
+    assert.equal((await internal(person)).body.approval_status, 'pending');
+    db.prepare("UPDATE health_event_registration SET status='rejected' WHERE id=?").run(fresh.body.registration_id);
+    assert.equal((await internal(person)).body.approval_status, 'rejected');
+    db.prepare("UPDATE user SET enabled='N' WHERE id=?").run(fresh.body.user_id);
+    assert.equal((await internal(person)).body.approval_status, 'rejected');
+    assert.equal((await request('POST', '/2/volunteers', manager, person)).body.error, 'ACCOUNT_DISABLED');
+    assert.equal(status(2, fresh.body.user_id), undefined);
+    assert.equal(db.prepare("SELECT COUNT(*) AS total FROM health_event_registration WHERE health_event_id=6").get().total, 1);
+  });
 });
