@@ -55,6 +55,7 @@ const { saveParticipantRegistration } = require('../services/healthEventParticip
 const { medicalServiceRequiredSql, medicalServiceCodes } = require('../utils/healthMedicalService');
 const { bookAppointments, readMedicalServiceCounts, fetchSlotsWithBooked, fetchReplacementSlots } = require('../services/healthEventAppointments');
 const { changeAppointment, AppointmentChangeError } = require('../services/healthEventAppointmentChange');
+const { adminReturnOptions } = require('../services/healthEventAppointmentReturn');
 const { withLegacyMedicalQuestions, decodeLegacyMedicalAnswers } = require('../services/healthMedicalLegacyForm');
 const { VolunteerRegistrationError, volunteerApprovalStatus, requestVolunteerRegistration, reviewVolunteerRegistration } = require('../services/healthEventVolunteerRegistration');
 const { DEFAULT_HEALTH_PASSWORD } = require('../services/healthEventConfirmation');
@@ -3401,6 +3402,11 @@ router.post('/health-events/registrations/:registrationId(\\d+)/appointments/:ap
   try {
     const result = await changeAppointment(mysqlConnection.promise(), Number(req.params.registrationId),
       Number(req.params.appointmentId), req.body, { managerId: Number(req.currentUser.id) });
+    if (req.body.action === 'reschedule_return') logger.info('Clinic appointment return ' + JSON.stringify({
+      manager_id: Number(req.currentUser.id), registration_id: Number(req.params.registrationId),
+      original_appointment_id: Number(req.params.appointmentId), appointment_id: result.appointment_id,
+      original_slot_id: req.body.expected_slot_id, slot_id: result.slot_id, confirmed_pending: req.body.confirm_pending === true
+    }));
     return res.json(result);
   } catch (error) {
     if (error instanceof AppointmentChangeError) return res.status(error.status).json({ error: error.code });
@@ -3455,11 +3461,15 @@ router.get('/health-events/registrations/:registrationId(\\d+)', verifyToken, re
        LEFT JOIN user vu ON vu.id = s.volunteer_user_id
        WHERE s.registration_id = ? ORDER BY s.scanned_at`, [registrationId]);
 
-    const canManage = registration.registration_role === 'beneficiary' && registration.status === 'registered'
-      && registration.deleted === 'N' && registration.event_enabled === 'Y' && !hasEventEnded(registration)
-      && !scans.some(scan => scan.scan_type === 'checkin');
+    const activeRegistration = registration.registration_role === 'beneficiary' && registration.status === 'registered'
+      && registration.deleted === 'N' && registration.event_enabled === 'Y' && !hasEventEnded(registration);
+    const canManage = activeRegistration && !scans.some(scan => scan.scan_type === 'checkin');
     const availableSlots = canManage ? await fetchReplacementSlots(mysqlConnection.promise(), registration.health_event_id,
       registration, appointments.filter(appointment => appointment.current_reservation)) : [];
+    const returns = activeRegistration ? await adminReturnOptions(mysqlConnection.promise(), registration, appointments)
+      : { byAppointment: new Map(), slots: new Map() };
+    const slotsById = new Map(availableSlots.map(s => [s.id, s]));
+    for (const slot of returns.slots.values()) slotsById.set(slot.id, slot);
 
     // Volunteer movement history: every stand/service session ever started
     // (rows are soft-ended with ended_at, never deleted).
@@ -3500,10 +3510,11 @@ router.get('/health-events/registrations/:registrationId(\\d+)', verifyToken, re
       dates: dates.map(d => ({ event_date: toSqlDateString(d.event_date), priority_service: d.priority_service })),
       can_cancel_registration: canManage,
       can_manage_appointments: canManage,
-      available_slots: availableSlots,
+      available_slots: [...slotsById.values()],
       appointments: appointments.map(a => ({
         ...a, current_reservation: Boolean(a.current_reservation), slot_date: toSqlDateString(a.slot_date),
-        requires_medical_service: Boolean(a.requires_medical_service)
+        requires_medical_service: Boolean(a.requires_medical_service),
+        ...(returns.byAppointment.get(a.id) || { can_reschedule_return: false, return_requires_confirmation: false, return_slot_ids: [] })
       })),
       answers,
       scans,

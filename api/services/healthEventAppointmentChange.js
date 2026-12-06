@@ -2,7 +2,8 @@
 
 const { hasEventEnded, nowInTimezone } = require('./healthEventPublicHome');
 const { lockActiveClinicManager } = require('./healthEventReservation');
-const { medicalServiceRequiredSql, medicalServiceForBooking } = require('../utils/healthMedicalService');
+const { medicalServiceRequiredSql } = require('../utils/healthMedicalService');
+const { fetchReturnVisits, returnEligibility, targetProblem } = require('./healthEventAppointmentReturn');
 
 class AppointmentChangeError extends Error {
   constructor(code, status = 409) {
@@ -85,11 +86,13 @@ async function moveAttendance(db, registrationId, eventId, previous, target, oth
 
 async function changeAppointment(pool, registrationId, appointmentId, change, actor) {
   const { action, expected_slot_id: expectedSlotId, slot_id: targetId } = change || {};
+  const returning = action === 'reschedule_return';
+  const privateLink = validId(actor?.reservationVersion);
   if (!validId(registrationId) || !validId(appointmentId) || !validId(expectedSlotId) ||
-      !['reschedule', 'cancel', 'rebook'].includes(action) || (action !== 'cancel' && !validId(targetId))) {
+      !['reschedule', 'cancel', 'rebook', 'reschedule_return'].includes(action) || (action !== 'cancel' && !validId(targetId)) ||
+      (returning && privateLink)) {
     throw new AppointmentChangeError('INVALID_DATA', 400);
   }
-  const privateLink = validId(actor?.reservationVersion);
   if (!privateLink && !validId(actor?.managerId)) throw new AppointmentChangeError('FORBIDDEN', 403);
   const db = await pool.getConnection();
   try {
@@ -106,7 +109,7 @@ async function changeAppointment(pool, registrationId, appointmentId, change, ac
        FROM health_event e JOIN user u ON u.id = ? AND u.deleted = 'N' WHERE e.id = ?`, [reg.user_id, reg.health_event_id]);
     const [[checkin]] = await db.query(
       "SELECT id FROM health_event_scan WHERE registration_id = ? AND scan_type = 'checkin' LIMIT 1", [registrationId]);
-    if (reg.status !== 'registered' || event?.enabled !== 'Y' || hasEventEnded(event) || checkin) {
+    if (reg.status !== 'registered' || event?.enabled !== 'Y' || hasEventEnded(event) || (checkin && !returning)) {
       throw new AppointmentChangeError('RESERVATION_CLOSED');
     }
     // Public registrations lock these same slot rows before consuming capacity.
@@ -135,33 +138,39 @@ async function changeAppointment(pool, registrationId, appointmentId, change, ac
       return { appointment_id: appointmentId, slot_id: expectedSlotId, status: 'cancelled' };
     }
     const target = slots.find(s => s.id === targetId);
-    if (!target || target.enabled !== 'Y' || target.slot_date < event.start_date || target.slot_date > event.end_date ||
-        target.slot_date + ' ' + target.start_time <= nowInTimezone(event.timezone)) throw new AppointmentChangeError('SLOT_NOT_FOUND');
-    if (target.service_key !== previous.service_key) throw new AppointmentChangeError('SERVICE_MISMATCH');
-    if (action === 'reschedule' && target.id === expectedSlotId) throw new AppointmentChangeError('APPOINTMENT_CHANGED');
-    try {
-      medicalServiceForBooking(target, previous.medical_service);
-    } catch (error) {
-      if (['INVALID_MEDICAL_SERVICE', 'MEDICAL_SERVICE_REQUIRED'].includes(error.code)) throw new AppointmentChangeError('SERVICE_MISMATCH');
-      throw error;
+    const visits = returning ? await fetchReturnVisits(db, reg.health_event_id, registrationId, event.timezone, true) : [];
+    const now = nowInTimezone(event.timezone);
+    if (returning) {
+      const eligibility = returnEligibility(previous, event, now.slice(0, 10), visits);
+      if (eligibility === 'ineligible') throw new AppointmentChangeError('RETURN_NOT_ELIGIBLE');
+      if (eligibility === 'confirm' && change.confirm_pending !== true) throw new AppointmentChangeError('RETURN_CONFIRMATION_REQUIRED');
     }
     const others = appointments.filter(a => a.id !== appointmentId && a.status === 'booked');
-    if (others.some(a => a.slot_id === target.id ||
-        (a.slot_date === target.slot_date && a.start_time < target.end_time && a.end_time > target.start_time))) {
-      throw new AppointmentChangeError('APPOINTMENT_CONFLICT');
-    }
+    const problem = targetProblem(action, previous, target, others, event, now);
+    if (problem) throw new AppointmentChangeError(problem);
     if (target.capacity != null) {
       const [[{ booked }]] = await db.query(
         "SELECT COUNT(*) AS booked FROM health_event_appointment WHERE slot_id = ? AND status = 'booked' FOR UPDATE", [target.id]);
       if (booked >= target.capacity) throw new AppointmentChangeError('SLOT_FULL');
     }
-    await moveAttendance(db, registrationId, reg.health_event_id, previous, target, others);
     // Allocate a fresh id to invalidate delayed edits to a previous booking,
     // including after a sequence that moves an appointment back to its old slot.
     const priorAtTarget = appointments.find(a => a.id !== appointmentId && a.slot_id === target.id);
     if (priorAtTarget && priorAtTarget.status !== 'cancelled') throw new AppointmentChangeError('APPOINTMENT_CONFLICT');
     if (priorAtTarget) await db.query('DELETE FROM health_event_appointment WHERE id = ?', [priorAtTarget.id]);
-    await db.query('DELETE FROM health_event_appointment WHERE id = ?', [appointmentId]);
+    if (returning) {
+      // Keep the original day and its submitted form answers. For imports whose
+      // only record of that day was the booked slot, retain it in the day roster.
+      await db.query(`INSERT IGNORE INTO health_event_registration_date (registration_id,event_date,priority_service)
+        VALUES (?,?,?)`, [registrationId, previous.slot_date, previous.service_key]);
+      await db.query(`INSERT INTO health_event_registration_date (registration_id,event_date,priority_service)
+        VALUES (?,?,?) ON DUPLICATE KEY UPDATE priority_service = COALESCE(priority_service, ?)`,
+        [registrationId, target.slot_date, target.service_key, target.service_key]);
+      await db.query("UPDATE health_event_appointment SET status = 'rescheduled' WHERE id = ?", [appointmentId]);
+    } else {
+      await moveAttendance(db, registrationId, reg.health_event_id, previous, target, others);
+      await db.query('DELETE FROM health_event_appointment WHERE id = ?', [appointmentId]);
+    }
     const [inserted] = await db.query('INSERT INTO health_event_appointment (registration_id, slot_id, medical_service) VALUES (?,?,?)',
       [registrationId, target.id, previous.medical_service]);
     await db.commit();
