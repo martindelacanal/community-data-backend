@@ -70,21 +70,22 @@ test(
     do {
       phone = '999' + randomInt(0, 10000000).toString().padStart(7, '0');
     } while (
-      await count("SELECT COUNT(*) n FROM user WHERE RIGHT(REGEXP_REPLACE(COALESCE(phone,''),'[^0-9]',''),10)=?", [phone])
+      await count("SELECT COUNT(*) n FROM user WHERE RIGHT(REGEXP_REPLACE(COALESCE(phone,''),'[^0-9]',''),10)=? OR username=?", [phone, phone])
     );
     let number = 0;
     async function user(name, role = 'beneficiary') {
+      const username = slug + '-' + ++number;
       const id = await ins('user', {
         firstname: name,
         lastname: lastName,
         date_of_birth: birth,
-        username: slug + '-' + ++number,
+        username,
         role_id: roles[role],
         enabled: 'Y',
         deleted: 'N',
         phone
       });
-      return { id, role };
+      return { id, role, username };
     }
     const manager = await user('Management', 'opsmanager'),
       admin = await user('Administrator', 'admin');
@@ -248,15 +249,55 @@ test(
         [claimant.id, otherTwin.id].sort((a, b) => a - b)
       );
       assert.equal(matches.find(p => p.user_id === claimant.id).registration_id, existing);
+      assert.ok(matches.every(p => !('phone' in p) && !('username' in p)));
+      const verify = account_identifier => lookup(entrance, { ...identity('Twin'), account_identifier });
+      const normalizedUsername = '  ' + claimant.username.toUpperCase() + ' ';
+      assert.deepEqual(expected(await verify(normalizedUsername), 200).people, matches.filter(p => p.user_id === claimant.id));
+      for (const identifier of [phone, phone.slice(-4), null, '', 'unknown-user']) {
+        expected(await verify(identifier), 409, 'ACCOUNT_IDENTIFIER_NOT_UNIQUE');
+      }
+      expected(await lookup(entrance, { ...identity('Nobody'), account_identifier: claimant.username }), 409, 'ACCOUNT_IDENTIFIER_NOT_UNIQUE');
       expected(await book(entrance, newBooking('Twin', dental)), 409, 'PARTICIPANT_EXISTS');
       expected(
         await book(entrance, { identity: identity('Twin'), user_id: unregistered.id, slot_id: dental }),
         409,
         'PARTICIPANT_MISMATCH'
       );
+      const selected = { identity: identity('Twin'), user_id: claimant.id, slot_id: dental };
+      expected(await book(entrance, selected), 409, 'ACCOUNT_IDENTIFIER_NOT_UNIQUE');
+      expected(await book(entrance, { ...selected, account_identifier: phone }), 409, 'ACCOUNT_IDENTIFIER_NOT_UNIQUE');
+      expected(await book(entrance, { ...selected, account_identifier: otherTwin.username }), 409, 'ACCOUNT_IDENTIFIER_NOT_UNIQUE');
+      // Two different full phones can end in the same four digits.
+      const alternate = '998' + phone.slice(3);
+      await db.query('UPDATE user SET phone=? WHERE id=?', [alternate, otherTwin.id]);
+      const formatted = '+1 (' + phone.slice(0, 3) + ') ' + phone.slice(3, 6) + '-' + phone.slice(6);
+      assert.deepEqual(expected(await verify(formatted), 200).people, matches.filter(p => p.user_id === claimant.id));
+      expected(await verify('2' + phone), 409, 'ACCOUNT_IDENTIFIER_NOT_UNIQUE');
+      // A phone and another participant's numeric username must not resolve to either account.
+      await db.query('UPDATE user SET username=? WHERE id=?', [phone, otherTwin.id]);
+      expected(await verify(phone), 409, 'ACCOUNT_IDENTIFIER_NOT_UNIQUE');
+      await db.query('UPDATE user SET username=? WHERE id=?', [otherTwin.username, otherTwin.id]);
+      // Contact data changed after lookup: the previously unique identifier is now shared.
+      await db.query('UPDATE user SET phone=? WHERE id=?', [phone, otherTwin.id]);
+      expected(await book(entrance, { ...selected, account_identifier: formatted }), 409, 'ACCOUNT_IDENTIFIER_NOT_UNIQUE');
+      assert.equal(await count('SELECT COUNT(*) n FROM health_event_appointment WHERE registration_id=?', [existing]), 0);
       const scansBefore = await scanCount();
-      const first = expected(await book(entrance, { registration_id: existing, slot_id: dental }), 200);
-      const second = expected(await book(manager, { identity: identity('Twin'), user_id: claimant.id, slot_id: dental }), 200);
+      await db.query('UPDATE user SET phone=? WHERE id=?', [alternate, otherTwin.id]);
+      const verified = expected(await verify(formatted), 200).people;
+      assert.deepEqual(verified.map(person => person.user_id), [claimant.id]);
+      const byPhone = { identity: identity('Twin'), user_id: verified[0].user_id, slot_id: dental, account_identifier: formatted };
+      const first = expected(await book(entrance, byPhone), 200);
+      assert.equal(first.user_id, claimant.id);
+      assert.equal(first.already_booked, false);
+      const retryByPhone = expected(await book(entrance, byPhone), 200);
+      assert.equal(retryByPhone.appointment_id, first.appointment_id);
+      assert.equal(retryByPhone.already_booked, true);
+      const second = expected(await book(manager, { ...selected, account_identifier: normalizedUsername }), 200);
+      assert.equal(expected(await book(manager, { registration_id: existing, slot_id: dental }), 200).appointment_id, first.appointment_id);
+      const distinctHint = phone.endsWith('0000') ? '9999' : '0000';
+      await db.query('UPDATE user SET phone=? WHERE id=?', ['998000' + distinctHint, otherTwin.id]);
+      assert.equal(expected(await book(entrance, selected), 200).appointment_id, first.appointment_id);
+      await db.query('UPDATE user SET phone=? WHERE id=?', [phone, otherTwin.id]);
       assert.equal(first.registration_id, existing);
       assert.equal(second.appointment_id, first.appointment_id);
       assert.equal(second.already_booked, true);

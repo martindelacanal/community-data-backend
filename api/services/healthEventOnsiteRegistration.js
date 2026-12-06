@@ -72,17 +72,41 @@ async function options(db, actor, eventId) {
   return { day: currentDay(event, now), slots: slots.filter(s => futureToday(s, now) && (s.capacity == null || s.booked < s.capacity)) };
 }
 
+const accountFields = `u.id AS user_id, u.firstname, u.lastname, u.username, u.phone,
+  DATE_FORMAT(u.date_of_birth, '%Y-%m-%d') AS date_of_birth`;
+const eligibleAccount = "u.role_id = 5 AND u.deleted = 'N' AND u.enabled = 'Y'";
+const phoneHint = phone => (phone || '').replace(/\D/g, '').slice(-4);
+
+function fullPhone(value) {
+  if (typeof value !== 'string' || !/^[+()\d\s.-]+$/.test(value)) return '';
+  const digits = value.replace(/\D/g, '');
+  return /^1?\d{10}$/.test(digits) ? digits.slice(-10) : '';
+}
+
+function verifyIdentifier(accounts, identifier) {
+  const username = typeof identifier === 'string' ? identifier.trim().toLowerCase() : '';
+  const phone = fullPhone(username);
+  const matches = accounts.filter(u => username && (
+    u.username?.trim().toLowerCase() === username || (phone && fullPhone(u.phone) === phone)
+  ));
+  if (matches.length !== 1) throw new OnsiteError('ACCOUNT_IDENTIFIER_NOT_UNIQUE');
+  return matches[0];
+}
+
+async function matchingAccounts(db, eventId, identity) {
+  const [rows] = await db.query(`SELECT ${accountFields}, r.id AS registration_id, r.status
+    FROM user u LEFT JOIN health_event_registration r ON r.user_id = u.id AND r.health_event_id = ? AND r.registration_role = 'beneficiary'
+    WHERE u.date_of_birth = ? AND ${eligibleAccount} ORDER BY u.id`, [eventId, identity.dateOfBirth]);
+  return rows.filter(u => samePerson(u, identity));
+}
+
 async function lookup(db, actor, eventId, identity) {
   await deskEvent(db, actor, eventId);
   checkIdentity(identity);
-  // Match using the same name normalization as public duplicate detection.
-  // Phone is only a last-four hint after full identity already matches.
-  const [rows] = await db.query(`SELECT u.id AS user_id, u.firstname, u.lastname,
-      DATE_FORMAT(u.date_of_birth, '%Y-%m-%d') AS date_of_birth, u.phone, r.id AS registration_id, r.status
-    FROM user u LEFT JOIN health_event_registration r ON r.user_id = u.id AND r.health_event_id = ? AND r.registration_role = 'beneficiary'
-    WHERE u.date_of_birth = ? AND u.role_id = 5 AND u.deleted = 'N' AND u.enabled = 'Y' ORDER BY u.id`, [eventId, identity.dateOfBirth]);
-  return { people: rows.filter(u => samePerson(u, identity)).map(u => ({
-    user_id: u.user_id, firstname: u.firstname, lastname: u.lastname, phone_last4: (u.phone || '').replace(/\D/g, '').slice(-4),
+  let accounts = await matchingAccounts(db, eventId, identity);
+  if (Object.hasOwn(identity, 'account_identifier')) accounts = [verifyIdentifier(accounts, identity.account_identifier)];
+  return { people: accounts.map(u => ({
+    user_id: u.user_id, firstname: u.firstname, lastname: u.lastname, phone_last4: phoneHint(u.phone),
     registration_id: u.registration_id, status: u.status
   })) };
 }
@@ -104,21 +128,35 @@ function validateBooking(input) {
 }
 
 async function resolveUser(db, event, input, createHealthEventUser) {
-  let userId = input.user_id;
+  if (input.user_id) {
+    const matches = await matchingAccounts(db, event.id, input.identity);
+    if (!matches.some(u => u.user_id === input.user_id)) throw new OnsiteError('PARTICIPANT_MISMATCH');
+    // Lock the matching accounts in ID order, then use their current contact details.
+    // Locking everyone with the same birthday would also block unrelated participants.
+    const [rows] = await db.query(`SELECT ${accountFields} FROM user u
+      WHERE u.id IN (?) AND ${eligibleAccount} ORDER BY u.id FOR UPDATE`, [matches.map(u => u.user_id)]);
+    const accounts = rows.filter(u => samePerson(u, input.identity));
+    const selected = accounts.find(u => u.user_id === input.user_id);
+    if (!selected) throw new OnsiteError('PARTICIPANT_MISMATCH');
+    const sharedHint = accounts.some(u => u.user_id !== selected.user_id && phoneHint(u.phone) === phoneHint(selected.phone));
+    if (sharedHint || Object.hasOwn(input, 'account_identifier')) {
+      if (verifyIdentifier(accounts, input.account_identifier).user_id !== selected.user_id) {
+        throw new OnsiteError('ACCOUNT_IDENTIFIER_NOT_UNIQUE');
+      }
+    }
+    return { userId: selected.user_id, credentials: null };
+  }
   if (input.registration_id) {
     const [[registration]] = await db.query(`SELECT user_id FROM health_event_registration WHERE id = ? AND health_event_id = ?
       AND registration_role = 'beneficiary'`, [input.registration_id, event.id]);
     if (!registration) throw new OnsiteError('PARTICIPANT_MISMATCH');
-    userId = registration.user_id;
-  }
-  if (userId) {
     const [[user]] = await db.query(`SELECT id, firstname, lastname, DATE_FORMAT(date_of_birth, '%Y-%m-%d') AS date_of_birth
-      FROM user WHERE id = ? AND role_id = 5 AND enabled = 'Y' AND deleted = 'N' FOR UPDATE`, [userId]);
+      FROM user WHERE id = ? AND role_id = 5 AND enabled = 'Y' AND deleted = 'N' FOR UPDATE`, [registration.user_id]);
     if (!user || (input.identity && !samePerson(user, input.identity))) throw new OnsiteError('PARTICIPANT_MISMATCH');
-    return { userId, credentials: null };
+    return { userId: user.id, credentials: null };
   }
   if (await findDuplicateParticipant(db, input.identity)) throw new OnsiteError('PARTICIPANT_EXISTS');
-  userId = await createHealthEventUser(db, {
+  const userId = await createHealthEventUser(db, {
     firstName: input.identity.firstName.trim(), lastName: input.identity.lastName.trim(), dateOfBirth: input.identity.dateOfBirth,
     phone: input.account.phone, uiLanguage: input.account.uiLanguage, roleId: 5, locationId: event.location_id,
     passwordHash: await bcrypt.hash(DEFAULT_HEALTH_PASSWORD, 8), resetPassword: 'Y'
@@ -168,7 +206,7 @@ async function book(pool, actor, eventId, input, createHealthEventUser) {
   const db = await pool.getConnection();
   let identityLock;
   try {
-    if (input.account) identityLock = await lockParticipantIdentity(db, input.identity);
+    if (input.account || input.user_id) identityLock = await lockParticipantIdentity(db, input.identity);
     await db.beginTransaction();
     const event = await deskEvent(db, actor, eventId, true);
     const { userId, credentials } = await resolveUser(db, event, input, createHealthEventUser);
