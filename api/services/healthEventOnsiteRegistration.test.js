@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { currentDay, futureToday, validateBooking, checkBookings } = require('./healthEventOnsiteRegistration');
+const { currentDay, openToday, validateBooking, checkBookings } = require('./healthEventOnsiteRegistration');
 
 const today = '2026-12-06';
 const now = today + ' 09:30:00';
@@ -22,16 +22,22 @@ test('onsite intake requires one stable selection or valid, explicitly consented
   assert.throws(() => validateBooking({ slot_id: 5, account: { ...account, phone: '1234' }, identity }), { code: 'INVALID_PHONE' });
 });
 
-test('onsite appointment times remain within the active local event day and start strictly after the current time', () => {
+test('onsite appointment times remain bookable on the active local day until the slot ends', () => {
   const event = { enabled: 'Y', start_date: '2026-12-05', end_date: today };
   assert.equal(currentDay(event, now), today);
   assert.throws(() => currentDay({ ...event, enabled: 'N' }, now), { code: 'EVENT_INACTIVE' });
   assert.throws(() => currentDay(event, '2026-12-04 12:00:00'), { code: 'EVENT_INACTIVE' });
   assert.throws(() => currentDay(event, '2026-12-07 00:00:00'), { code: 'EVENT_INACTIVE' });
-  assert.equal(futureToday(slot, now), true);
-  assert.equal(futureToday({ ...slot, start_time: '09:30:00' }, now), false);
-  assert.equal(futureToday({ ...slot, start_time: '09:30' }, now), false);
-  assert.equal(futureToday({ ...slot, slot_date: '2026-12-07' }, now), false);
+  assert.equal(openToday(slot, now), true);
+  for (const end_time of ['12:00', '12:00:00']) {
+    const window = { ...slot, end_time };
+    assert.equal(openToday(window, today + ' 11:00:00'), true);
+    assert.equal(openToday(window, today + ' 11:59:59'), true);
+    assert.equal(openToday(window, today + ' 12:00:00'), false);
+    assert.equal(openToday(window, today + ' 12:00:01'), false);
+  }
+  assert.equal(openToday({ ...slot, slot_date: '2026-12-07' }, now), false);
+  assert.equal(openToday({ ...slot, slot_date: '2026-12-05' }, now), false);
 });
 
 test('retries preserve appointments, cancelled bookings require a decision and prior pending returns remain manager-only', () => {

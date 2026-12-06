@@ -38,8 +38,8 @@ function currentDay(event, now) {
   return day;
 }
 
-function futureToday(slot, now) {
-  return slot && slot.slot_date === now.slice(0, 10) && slot.slot_date + ' ' + slot.start_time > now;
+function openToday(slot, now) {
+  return slot && slot.slot_date === now.slice(0, 10) && slot.end_time > now.slice(11);
 }
 
 async function deskEvent(db, actor, eventId, lock = false) {
@@ -69,7 +69,7 @@ async function options(db, actor, eventId) {
   const event = await deskEvent(db, actor, eventId);
   const slots = await fetchSlotsWithBooked(db, eventId, true);
   const now = nowInTimezone(event.timezone);
-  return { day: currentDay(event, now), slots: slots.filter(s => futureToday(s, now) && (s.capacity == null || s.booked < s.capacity)) };
+  return { day: currentDay(event, now), slots: slots.filter(s => openToday(s, now) && (s.capacity == null || s.booked < s.capacity)) };
 }
 
 const accountFields = `u.id AS user_id, u.firstname, u.lastname, u.username, u.phone,
@@ -217,7 +217,7 @@ async function book(pool, actor, eventId, input, createHealthEventUser) {
       FROM health_event_slot s WHERE s.id = ? AND s.health_event_id = ? FOR UPDATE`, [input.slot_id, eventId]);
     const now = nowInTimezone(event.timezone);
     currentDay(event, now);
-    if (!futureToday(slot, now)) throw new OnsiteError('SLOT_NOT_FOUND');
+    if (!openToday(slot, now)) throw new OnsiteError('SLOT_NOT_FOUND');
     const medical = medicalServiceForBooking(slot, input.medical_service);
     const [appointments] = await db.query(`SELECT a.id, a.slot_id, a.status, a.medical_service, s.service_key,
       DATE_FORMAT(s.slot_date,'%Y-%m-%d') AS slot_date, TIME_FORMAT(s.start_time,'%H:%i:%s') AS start_time,
@@ -249,4 +249,4 @@ async function book(pool, actor, eventId, input, createHealthEventUser) {
   }
 }
 
-module.exports = { options, lookup, book, OnsiteError, currentDay, futureToday, validateBooking, checkBookings };
+module.exports = { options, lookup, book, OnsiteError, currentDay, openToday, validateBooking, checkBookings };

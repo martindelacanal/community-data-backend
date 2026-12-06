@@ -398,5 +398,20 @@ test(
       );
       assert.equal(await scanCount(), scansBefore);
     });
+    await t.test('the desk lists and books remaining seats in the current local time slot until its end', async () => {
+      const ongoing = await slot(day, '14', 'dental', 2);
+      const zeroCapacity = await slot(day, '14', 'vision', 0);
+      t.mock.timers.setTime(new Date('2026-12-06T22:26:00Z').getTime());
+      const listed = expected(await options(entrance), 200).slots;
+      assert.ok(listed.some(s => s.id === ongoing));
+      assert.ok(!listed.some(s => s.id === zeroCapacity));
+      expected(await book(entrance, newBooking('Noseat', zeroCapacity)), 409, 'SLOT_FULL');
+      assert.equal(expected(await book(entrance, newBooking('Walkin', ongoing)), 200).slot_id, ongoing);
+
+      t.mock.timers.setTime(new Date('2026-12-06T22:30:00Z').getTime());
+      assert.ok(!expected(await options(entrance), 200).slots.some(s => s.id === ongoing));
+      expected(await book(entrance, newBooking('Late', ongoing)), 409, 'SLOT_NOT_FOUND');
+      assert.equal(await count('SELECT COUNT(*) n FROM health_event_appointment WHERE slot_id=?', [ongoing]), 1);
+    });
   }
 );
