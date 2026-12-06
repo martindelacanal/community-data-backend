@@ -47,11 +47,14 @@ async function withTransaction(pool, operation) {
   }
 }
 
-async function assignWristband(pool, { eventId, registrationId, uid: rawUid, source: rawSource, operatorId, replace = false }) {
+async function assignWristband(pool, { eventId, registrationId, uid: rawUid, source: rawSource, operatorId, replace = false, expectedCredentialId }) {
   const uid = normalizeWristbandUid(rawUid);
   const source = normalizeWristbandSource(rawSource);
   if (!uid) throw new HealthWristbandError('INVALID_WRISTBAND_UID');
   if (!source || !Number.isSafeInteger(registrationId) || registrationId <= 0) throw new HealthWristbandError('INVALID_DATA');
+  if (expectedCredentialId !== undefined && (!replace || !Number.isSafeInteger(expectedCredentialId) || expectedCredentialId <= 0)) {
+    throw new HealthWristbandError('INVALID_DATA');
+  }
   return withTransaction(pool, async connection => {
     const [lookup] = await connection.query(
       'SELECT user_id FROM health_event_registration WHERE id = ? AND health_event_id = ? LIMIT 1', [registrationId, eventId]);
@@ -67,6 +70,9 @@ async function assignWristband(pool, { eventId, registrationId, uid: rawUid, sou
       'SELECT * FROM health_event_wristband WHERE active_registration_id = ? LIMIT 1 FOR UPDATE', [registrationId]);
     const existing = existingRows[0];
     if (existing && existing.uid === uid) return { credential: credentialShape(existing), already_assigned: true };
+    if (expectedCredentialId !== undefined && existing?.id !== expectedCredentialId) {
+      throw new HealthWristbandError('WRISTBAND_CHANGED', 409);
+    }
     if (existing && replace !== true) throw new HealthWristbandError('PARTICIPANT_HAS_WRISTBAND', 409);
     const [conflicts] = await connection.query(
       'SELECT id FROM health_event_wristband WHERE active_uid = ? LIMIT 1 FOR UPDATE', [uid]);

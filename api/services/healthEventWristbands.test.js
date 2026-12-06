@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { recordStaffAttendance, lockActiveWristband, withTransaction, returnWristband, releaseOnEventCheckout } = require('./healthEventWristbands');
+const { recordStaffAttendance, lockActiveWristband, withTransaction, returnWristband, releaseOnEventCheckout, assignWristband } = require('./healthEventWristbands');
 
 test('staff duplicate replays its attendance and never writes a beneficiary visit', async () => {
   const sqls = [];
@@ -28,6 +28,23 @@ test('staff open checkin closes in a separate table with timezone and pairing', 
 test('scan rejects a binding that was returned or replaced after resolution', async () => {
   const connection = { query: async () => [[]] };
   await assert.rejects(() => lockActiveWristband(connection, 1, 2, 3), { code: 'WRISTBAND_NOT_ASSIGNED', status: 404 });
+});
+
+test('replacement must still refer to the reviewed credential, including when it was returned', async () => {
+  for (const bindings of [[], [{ id: 11, uid: '04000000000002' }]]) {
+    const responses = [[{ user_id: 2 }], [{ id: 2 }], [{ id: 3, health_event_id: 1,
+      registration_role: 'beneficiary', status: 'registered', user_enabled: 'Y', user_deleted: 'N' }], bindings];
+    let rolledBack = false;
+    const connection = { beginTransaction: async () => {}, rollback: async () => { rolledBack = true; },
+      release: () => {}, query: async sql => {
+        assert.match(sql, /^\s*SELECT /);
+        return [responses.shift()];
+      } };
+    const pool = { getConnection: async () => connection };
+    await assert.rejects(assignWristband(pool, { eventId: 1, registrationId: 3, uid: '04000000000003',
+      source: 'nfc_native', operatorId: 4, replace: true, expectedCredentialId: 10 }), { code: 'WRISTBAND_CHANGED', status: 409 });
+    assert.equal(rolledBack, true);
+  }
 });
 
 function returnScenario(owner, presence) {

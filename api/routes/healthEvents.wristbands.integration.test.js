@@ -126,6 +126,18 @@ test('Health Events wristbands: ACL, concurrent bindings, history, reuse and att
     await db.query('INSERT INTO health_event_volunteer_assignment(health_event_id,user_id,stand_id) VALUES (?,?,?)', [eventA, entryOperator.id, entry]);
     assert.equal(ok(await request(list, entryOperator)).rows.length, 3);
     assert.ok(ok(await request(`${list}?role=volunteer`, entryOperator)).rows.some(row => row.registration_id === regStaff));
+    for (const directory of [list, `/${eventA}/registrants`]) {
+      const formattedPhone = '+1 (' + syntheticPhone.slice(0, 3) + ') ' + syntheticPhone.slice(3, 6) + '-' + syntheticPhone.slice(6);
+      for (const search of ['Beneficiary   A Synthetic Wristband Test', formattedPhone]) {
+        const result = ok(await request(`${directory}?search=${encodeURIComponent(search)}`, entryOperator));
+        assert.deepEqual(result.rows.map(row => row.registration_id), [regA]);
+      }
+    }
+    assert.equal(ok(await request(`${list}?registration_id=${regB}`, entryOperator)).rows[0].user_id, benB.id);
+    assert.equal(ok(await request(`${list}?registration_id=${regOther}`, entryOperator)).total, 0);
+    assert.equal(ok(await request(`${list}?registration_id=${regStaff}`, entryOperator)).total, 0);
+    ok(await request(`${list}?registration_id=3a`, entryOperator), 400, 'INVALID_DATA');
+    ok(await request(`${list}?registration_id=${regA}`, otherOperator), 403, 'FORBIDDEN');
     const uid1 = '04' + crypto.randomBytes(6).toString('hex').toUpperCase();
     const uid2 = '04' + crypto.randomBytes(6).toString('hex').toUpperCase();
     const uid3 = '04' + crypto.randomBytes(6).toString('hex').toUpperCase();
@@ -165,6 +177,11 @@ test('Health Events wristbands: ACL, concurrent bindings, history, reuse and att
     const pinReplay = ok(await request('/scan', admin, { event_id: eventA, stand_id: booth, pin: pin.pin, confirmed: true }));
     assert.equal(pinReplay.scan_id, checkinId);
     assert.equal(pinReplay.duplicate, true);
+    for (const identity of [qrReplay, phoneReplay, pinReplay]) {
+      assert.equal(identity.registration.id, regA);
+      const selected = ok(await request(`${list}?registration_id=${identity.registration.id}`, entryOperator));
+      assert.equal(selected.rows[0].credential.id, credential1);
+    }
     const [[metadata]] = await db.query('SELECT source,wristband_id FROM health_event_wristband_scan WHERE scan_id = ?', [checkinId]);
     assert.equal(metadata.source, 'nfc_native');
     assert.equal(metadata.wristband_id, credential1);
@@ -181,7 +198,10 @@ test('Health Events wristbands: ACL, concurrent bindings, history, reuse and att
     assert.equal(qrAfterCheckout.scan_id, checkout.scan_id);
     assert.equal(qrAfterCheckout.scan_type, 'checkout');
     assert.equal(qrAfterCheckout.duplicate, true);
-    const swapped = ok(await request(`${list}/assign`, admin, assign(regA, uid2, { replace: true })));
+    const swap = assign(regA, uid2, { replace: true, expected_credential_id: credential1 });
+    const swapped = ok(await request(`${list}/assign`, admin, swap));
+    assert.equal(ok(await request(`${list}/assign`, admin, swap)).already_assigned, true);
+    ok(await request(`${list}/assign`, admin, assign(regA, uid3, { replace: true, expected_credential_id: credential1 })), 409, 'WRISTBAND_CHANGED');
     const [[oldBinding]] = await db.query('SELECT active_uid,release_reason FROM health_event_wristband WHERE id = ?', [credential1]);
     assert.equal(oldBinding.active_uid, null);
     assert.equal(oldBinding.release_reason, 'replaced');
@@ -220,6 +240,27 @@ test('Health Events wristbands: ACL, concurrent bindings, history, reuse and att
     const staffList = ok(await request(`${list}?role=volunteer`, admin));
     assert.equal(staffList.rows.find(row => row.registration_id === regStaff).staff_attendance.scan_type, 'checkout');
     ok(await request(`/${eventB}/wristbands/${staffBinding.credential.id}/return`, admin, {}), 404, 'WRISTBAND_NOT_FOUND');
+    // Intake with a shared family phone: follow the selected person, including a new walk-in.
+    const walkin = await user('Zed Walkin');
+    await db.query('UPDATE user SET phone = ? WHERE id = ?', [syntheticPhone, walkin.id]);
+    const intakePayload = { event_id: eventA, stand_id: entry, phone: syntheticPhone, confirmed: true };
+    const candidates = ok(await request('/scan', entryOperator, intakePayload)).candidates;
+    assert.deepEqual(candidates.map(c => c.user_id).sort(), [benA.id, walkin.id].sort());
+    const intake = ok(await request('/scan', entryOperator, { ...intakePayload, user_id: walkin.id }));
+    assert.equal(intake.registration.source, 'walkin');
+    const exact = ok(await request(`${list}?registration_id=${intake.registration.id}`, entryOperator));
+    assert.deepEqual(exact.rows.map(r => [r.user_id, r.credential]), [[walkin.id, null]]);
+    // More recent scans at another stand, by another operator or in another event are irrelevant.
+    await db.query(`INSERT INTO health_event_scan(health_event_id,stand_id,registration_id,scanned_user_id,volunteer_user_id,scan_type)
+      VALUES (?,?,?,?,?,'checkin'),(?,?,?,?,?,'checkin'),(?,?,?,?,?,'checkin')`,
+      [eventA, booth, regB, benB.id, entryOperator.id, eventA, entry, regB, benB.id, admin.id,
+       eventB, otherEntry, regOther, benOther.id, entryOperator.id]);
+    const ids = route => request(route, entryOperator).then(response => ok(response).rows.map(r => r.registration_id));
+    assert.deepEqual(await ids(`${list}?pageSize=1`), [intake.registration.id]);
+    assert.deepEqual(await ids(`${list}?page=2&pageSize=1`), [regA]);
+    assert.deepEqual(await ids(`${list}?search=${syntheticPhone}`), [regA, intake.registration.id]);
+    await db.query('UPDATE health_event_scan SET scanned_at = NOW(3) - INTERVAL 11 MINUTE WHERE id = ?', [intake.scan_id]);
+    assert.deepEqual(await ids(`${list}?pageSize=1`), [regA]);
     // A disabled entry stand cannot preserve its operator's hardware access.
     await db.query("UPDATE health_event_stand SET enabled='N' WHERE id = ?", [entry]);
     ok(await request(list, entryOperator), 403, 'FORBIDDEN');

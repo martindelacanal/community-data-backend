@@ -1679,6 +1679,22 @@ function stripPhoneSql(column) {
   return `REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(${column}, '-', ''), ' ', ''), '(', ''), ')', ''), '+', ''), '.', '')`;
 }
 
+function entryDirectorySearch(search, extraColumns, params) {
+  if (!search) return '';
+  const columns = ['u.firstname', 'u.lastname', 'u.phone', 'u.username', ...extraColumns];
+  const terms = columns.map(column => `${column} LIKE ?`);
+  params.push(...columns.map(() => `%${search}%`));
+  terms.push("CONCAT_WS(' ', TRIM(u.firstname), TRIM(u.lastname)) LIKE ?");
+  params.push(`%${search.trim().split(/\s+/).join('% ')}%`);
+  const digits = normalizePhoneDigits(search);
+  if (digits && /^[+\d\s().-]+$/.test(search)) {
+    terms.push(`${stripPhoneSql('u.phone')} LIKE ?`);
+    const number = digits.length === 11 && digits.startsWith('1') ? digits.slice(1) : digits;
+    params.push(`%${number}%`);
+  }
+  return ` AND (${terms.join(' OR ')})`;
+}
+
 /** Name shown to a volunteer in "already scanned by ..." messages (null when unknown). */
 async function volunteerDisplayName(userId) {
   if (!Number.isInteger(userId) || userId <= 0) return null;
@@ -2355,21 +2371,36 @@ router.get('/health-events/:id(\\d+)/wristbands', verifyToken, requireVolunteer,
     const search = String(req.query.search || '').trim().slice(0, 150);
     const params = [event.id, role];
     let filter = '';
-    if (search) {
-      filter = ' AND (u.firstname LIKE ? OR u.lastname LIKE ? OR u.phone LIKE ? OR u.username LIKE ? OR w.uid LIKE ?)';
-      params.push(...Array(5).fill(`%${search}%`));
+    const registrationId = req.query.registration_id;
+    if (registrationId !== undefined) {
+      if (typeof registrationId !== 'string' || !/^[1-9]\d*$/.test(registrationId) || !Number.isSafeInteger(Number(registrationId))) {
+        return res.status(400).json({ error: 'INVALID_DATA' });
+      }
+      filter += ' AND r.id = ?';
+      params.push(Number(registrationId));
     }
+    filter += entryDirectorySearch(search, ['w.uid'], params);
     const base = `FROM health_event_registration r INNER JOIN user u ON u.id = r.user_id
       LEFT JOIN health_event_wristband w ON w.active_registration_id = r.id
       LEFT JOIN health_event_staff_attendance sa ON sa.id =
         (SELECT MAX(a.id) FROM health_event_staff_attendance a WHERE a.registration_id = r.id)
       WHERE r.health_event_id = ? AND r.registration_role = ? AND u.deleted = 'N'${filter}`;
     const [[count]] = await mysqlConnection.promise().query(`SELECT COUNT(*) AS total ${base}`, params);
+    // An installed client can open the wristband desk just after checking someone in.
+    // Use the same ordering on every page; never promote a person into a search result.
+    const prioritizeRecentEntry = role === 'beneficiary' && !search && registrationId === undefined;
+    const recentOrder = prioritizeRecentEntry ? `CASE WHEN r.status = 'registered' AND u.enabled = 'Y'
+      AND r.id = (SELECT s.registration_id FROM health_event_scan s
+        JOIN health_event_stand st ON st.id = s.stand_id AND st.health_event_id = s.health_event_id
+        WHERE s.health_event_id = ? AND s.volunteer_user_id = ? AND st.is_entry = 'Y'
+          AND s.scan_type = 'checkin' AND s.scanned_at BETWEEN NOW(3) - INTERVAL 10 MINUTE AND NOW(3)
+        ORDER BY s.scanned_at DESC, s.id DESC LIMIT 1) THEN 0 ELSE 1 END, ` : '';
+    const orderParams = prioritizeRecentEntry ? [event.id, req.currentUser.id] : [];
     const [rows] = await mysqlConnection.promise().query(
       `SELECT r.id AS registration_id, r.user_id, r.registration_role, r.status, u.firstname, u.lastname,
        u.phone, u.enabled AS user_enabled, w.id AS credential_id, w.uid, w.source, w.assigned_at,
        sa.id AS staff_attendance_id, sa.scan_type AS staff_scan_type, sa.scanned_at AS staff_scanned_at, sa.source AS staff_source
-       ${base} ORDER BY u.firstname, u.lastname, r.id LIMIT ? OFFSET ?`, [...params, pageSize, (page - 1) * pageSize]);
+       ${base} ORDER BY ${recentOrder}u.firstname, u.lastname, r.id LIMIT ? OFFSET ?`, [...params, ...orderParams, pageSize, (page - 1) * pageSize]);
     res.json({ total: Number(count.total), page, pageSize, rows: rows.map(row => ({
       registration_id: row.registration_id, user_id: row.user_id, registration_role: row.registration_role,
       status: row.status, firstname: row.firstname, lastname: row.lastname, phone: row.phone,
@@ -2408,7 +2439,8 @@ router.post('/health-events/:id(\\d+)/wristbands/assign', verifyToken, requireVo
     if (hasEventEnded(event)) return res.status(410).json({ error: 'EVENT_ENDED' });
     const result = await healthEventWristbands.assignWristband(mysqlConnection.promise(), {
       eventId: Number(event.id), registrationId: Number(req.body.registration_id), uid: req.body.uid,
-      source: req.body.source, replace: req.body.replace === true, operatorId: Number(req.currentUser.id)
+      source: req.body.source, replace: req.body.replace === true, expectedCredentialId: req.body.expected_credential_id,
+      operatorId: Number(req.currentUser.id)
     });
     res.json(result);
   } catch (error) { wristbandFailure(res, error, 'assign'); }
@@ -2454,12 +2486,7 @@ router.get('/health-events/:id(\\d+)/registrants', verifyToken, requireVolunteer
     const search = String(req.query.search || '').trim();
 
     const params = [eventId];
-    let searchFilter = '';
-    if (search) {
-      searchFilter = ' AND (u.firstname LIKE ? OR u.lastname LIKE ? OR u.email LIKE ? OR r.contact_email LIKE ? OR u.phone LIKE ? OR u.username LIKE ?)';
-      const like = `%${search}%`;
-      params.push(like, like, like, like, like, like);
-    }
+    const searchFilter = entryDirectorySearch(search, ['u.email', 'r.contact_email'], params);
 
     const [countRows] = await mysqlConnection.promise().query(
       `SELECT COUNT(*) AS total
