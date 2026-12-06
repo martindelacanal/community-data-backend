@@ -59,7 +59,7 @@ const { adminReturnOptions } = require('../services/healthEventAppointmentReturn
 const onsiteRegistration = require('../services/healthEventOnsiteRegistration');
 const { withLegacyMedicalQuestions, decodeLegacyMedicalAnswers } = require('../services/healthMedicalLegacyForm');
 const { VolunteerRegistrationError, volunteerApprovalStatus, requestVolunteerRegistration, reviewVolunteerRegistration,
-  findInternalVolunteer } = require('../services/healthEventVolunteerRegistration');
+  findInternalVolunteer, searchVolunteerAccounts, enrollInternalVolunteer } = require('../services/healthEventVolunteerRegistration');
 const { DEFAULT_HEALTH_PASSWORD } = require('../services/healthEventConfirmation');
 const { validateClinicContactEmail } = require('../utils/clinicContactEmail');
 const { normalizeWristbandSource, assertAssignableRegistration, buildHealthStaffDebounceKey, HealthWristbandError } = require('../utils/healthWristband');
@@ -3599,7 +3599,38 @@ router.get('/health-events/registrations/:registrationId(\\d+)', verifyToken, re
   }
 });
 
+async function authorizeInternalVolunteerRegistration(db, managerId, eventId) {
+  if (!await lockActiveClinicManager(db, managerId)) throw new VolunteerRegistrationError('FORBIDDEN', 403);
+  // The existing manual form can also be used while staff prepare a draft event.
+  if (eventId == null) return;
+  const event = await lockParticipantIntake(db, eventId);
+  if (!event) throw new VolunteerRegistrationError('NOT_FOUND', 404);
+  if (event.enabled !== 'Y' || hasEventEnded(event)) throw new VolunteerRegistrationError('EVENT_INACTIVE', 409);
+}
+
+router.get('/health-events/:id(\\d+)/volunteer-accounts', verifyToken, requireAdmin, async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  let connection;
+  try {
+    const eventId = Number(req.params.id);
+    connection = await mysqlConnection.promise().getConnection();
+    await connection.beginTransaction();
+    await authorizeInternalVolunteerRegistration(connection, req.currentUser.id, eventId);
+    const result = await searchVolunteerAccounts(connection, eventId, req.query.search);
+    await connection.commit();
+    res.json(result);
+  } catch (error) {
+    if (connection) await connection.rollback();
+    if (error instanceof VolunteerRegistrationError) return res.status(error.status).json({ error: error.code });
+    logger.error('Health event volunteer account search error: ' + (error.code || 'INTERNAL'));
+    res.status(500).json({ error: 'INTERNAL' });
+  } finally {
+    if (connection) connection.release();
+  }
+});
+
 router.post('/health-events/:id(\\d+)/volunteers', verifyToken, requireAdmin, async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
   let connection;
   let identityLock;
   try {
@@ -3608,41 +3639,44 @@ router.post('/health-events/:id(\\d+)/volunteers', verifyToken, requireAdmin, as
     if (!event) {
       return res.status(404).json({ error: 'NOT_FOUND' });
     }
-    const { firstName, lastName, phone, dateOfBirth } = req.body;
-    if (!req.body.email) {
-      return res.status(400).json({ error: 'INVALID_ACCOUNT_DATA' });
+    const body = req.body || {};
+    const { firstName, lastName, phone, dateOfBirth } = body;
+    const selected = Object.hasOwn(body, 'user_id');
+    let email;
+    if (selected) {
+      if (!Number.isSafeInteger(body.user_id) || body.user_id <= 0 || Object.keys(body).length !== 1) {
+        return res.status(400).json({ error: 'INVALID_DATA' });
+      }
+    } else {
+      if (!body.email) return res.status(400).json({ error: 'INVALID_ACCOUNT_DATA' });
+      if (!validPersonName(firstName) || (lastName && !validPersonName(lastName))) {
+        return res.status(400).json({ error: 'INVALID_NAME_CHARACTERS' });
+      }
+      if (dateOfBirth && !validBirthDate(dateOfBirth)) return res.status(400).json({ error: 'INVALID_DATE_OF_BIRTH' });
+      const contact = await validateClinicContactEmail(body.email);
+      if (contact.error) return res.status(400).json({ error: contact.error });
+      if (!contact.email) return res.status(400).json({ error: 'INVALID_ACCOUNT_DATA' });
+      // Volunteer logins keep the spelling entered at signup, including international domains.
+      email = body.email.trim();
     }
-    if (!validPersonName(firstName) || (lastName && !validPersonName(lastName))) {
-      return res.status(400).json({ error: 'INVALID_NAME_CHARACTERS' });
-    }
-    if (dateOfBirth && !validBirthDate(dateOfBirth)) return res.status(400).json({ error: 'INVALID_DATE_OF_BIRTH' });
-    const contact = await validateClinicContactEmail(req.body.email);
-    if (contact.error) return res.status(400).json({ error: contact.error });
-    if (!contact.email) return res.status(400).json({ error: 'INVALID_ACCOUNT_DATA' });
-    // Volunteer logins keep the spelling entered at signup, including international domains.
-    const email = req.body.email.trim();
     connection = await mysqlConnection.promise().getConnection();
     if (lastName && dateOfBirth) identityLock = await lockParticipantIdentity(connection, { firstName, lastName, dateOfBirth });
     await connection.beginTransaction();
-    if (!await lockActiveClinicManager(connection, req.currentUser.id)) throw new VolunteerRegistrationError('FORBIDDEN', 403);
-    const user = await findInternalVolunteer(connection, email, { firstName, lastName, dateOfBirth });
-    let userId = user?.id;
+    await authorizeInternalVolunteerRegistration(connection, req.currentUser.id, selected ? id : null);
+    let user;
     let credentials = null;
-    if (user) {
-      const [[existing]] = await connection.query(`SELECT id, status FROM health_event_registration WHERE health_event_id = ?
-        AND user_id = ? AND registration_role = 'volunteer' FOR UPDATE`, [id, user.id]);
-      if (user.enabled !== 'Y' && (!existing || !['pending_activation', 'rejected'].includes(existing.status))) {
-        throw new VolunteerRegistrationError('ACCOUNT_DISABLED', 409);
-      }
-      if (existing) {
-        await connection.commit();
-        return res.json({ user_id: userId, credentials, registration_id: existing.id,
-          approval_status: volunteerApprovalStatus(existing.status), already_registered: true });
-      }
+    if (selected) {
+      [[user]] = await connection.query(`SELECT id, email, enabled FROM user
+        WHERE id = ? AND role_id = 11 AND deleted = 'N' FOR UPDATE`, [body.user_id]);
+      if (!user) throw new VolunteerRegistrationError('VOLUNTEER_NOT_FOUND', 404);
+      email = user.email?.trim() || null;
     } else {
+      user = await findInternalVolunteer(connection, email, { firstName, lastName, dateOfBirth });
+    }
+    if (!user) {
       const username = await generateUniqueUsername(connection, firstName.trim(), (lastName || '').trim());
       const password = DEFAULT_HEALTH_PASSWORD;
-      userId = await createHealthEventUser(connection, {
+      const userId = await createHealthEventUser(connection, {
         username,
         passwordHash: await bcryptjs.hash(password, 8),
         email,
@@ -3656,12 +3690,11 @@ router.post('/health-events/:id(\\d+)/volunteers', verifyToken, requireAdmin, as
         uiLanguage: 'en',
         resetPassword: 'Y'
       });
+      user = { id: userId, enabled: 'Y' };
       credentials = { username, password };
     }
 
-    const [regResult] = await connection.query(
-      `INSERT INTO health_event_registration(health_event_id, user_id, registration_role, contact_email, source, status, submitted_at)
-       VALUES (?,?,?,?,?,?,NOW())`, [id, userId, 'volunteer', email, 'admin', 'registered']);
+    const enrollment = await enrollInternalVolunteer(connection, id, user, email);
     await connection.commit();
 
     // Best-effort emails after commit: credentials to the volunteer (when fresh
@@ -3684,9 +3717,8 @@ router.post('/health-events/:id(\\d+)/volunteers', verifyToken, requireAdmin, as
         logger.error('healthEvents admin volunteer credentials email error: ' + emailError.message);
       }
     }
-    dispatchRegistrationEmails(event, regResult.insertId, 'volunteer');
-    res.status(200).json({ user_id: userId, credentials, registration_id: regResult.insertId,
-      approval_status: 'approved', already_registered: false });
+    if (!enrollment.already_registered) dispatchRegistrationEmails(event, enrollment.registration_id, 'volunteer');
+    res.status(200).json({ user_id: user.id, credentials, ...enrollment });
   } catch (error) {
     if (connection) {
       try { await connection.rollback(); } catch (e) { /* noop */ }

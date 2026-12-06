@@ -190,4 +190,58 @@ test('volunteers apply for another clinic with their own login and staff review 
     assert.equal(status(2, fresh.body.user_id), undefined);
     assert.equal(db.prepare("SELECT COUNT(*) AS total FROM health_event_registration WHERE health_event_id=6").get().total, 1);
   });
+
+  await t.test('managers find existing volunteer accounts and add the selected identity without issuing new credentials', async () => {
+    db.exec(`INSERT INTO user(id,firstname,lastname,username,email,role_id,enabled,password) VALUES
+      (501,'Sam','Search','sam.noemail',NULL,11,'Y','keep-me'),
+      (502,'Sam','Search','sam.delivery','delivery2@example.test',4,'Y','original'),
+      (503,'Sam','Search','sam.inactive',NULL,11,'N','original'),
+      (504,'Sam','Search','sam.pending','pending@example.test',11,'N','original'),
+      (505,'Sam','Search','sam.deleted','removed@example.test',11,'Y','original');
+      UPDATE user SET deleted='Y' WHERE id=505;
+      INSERT INTO health_event_registration(health_event_id,user_id,registration_role,status) VALUES (5,504,'volunteer','pending_activation');`);
+    const search = (value, auth = manager, event = 5) => request('GET',
+      '/' + event + '/volunteer-accounts?search=' + encodeURIComponent(value), auth);
+    const add = (data, auth = manager, event = 5) => request('POST', '/' + event + '/volunteers', auth, data);
+    assert.equal((await search('Sam', null)).status, 401);
+    assert.equal((await search('Sam', volunteer)).status, 403);
+    assert.equal((await search('Sam', token(502, 'admin'))).status, 403);
+    assert.equal((await search('S')).body.error, 'INVALID_SEARCH');
+    assert.equal((await search('%_')).body.rows.length, 0);
+    const result = await search('  Search   Sam  ');
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body.rows.map(r => r.user_id), [501, 504]);
+    assert.deepEqual(result.body.rows[0], { user_id: 501, firstname: 'Sam', lastname: 'Search', username: 'sam.noemail',
+      email_hint: null, registration_id: null, registration_status: null, approval_status: null });
+    assert.equal((await search('pending@example.test')).body.rows[0].email_hint, 'p***@example.test');
+    assert.equal((await search('sam.noemail')).body.rows[0].user_id, 501);
+    assert.equal((await search('sam.pending', manager, 6)).body.rows.length, 0);
+    assert.equal((await add({ user_id: 501, email: 'replacement@example.test' })).body.error, 'INVALID_DATA');
+    assert.equal((await add({ user_id: 502 })).body.error, 'VOLUNTEER_NOT_FOUND');
+    assert.equal((await add({ user_id: 505 })).body.error, 'VOLUNTEER_NOT_FOUND');
+    assert.equal((await add({ user_id: 503 })).body.error, 'ACCOUNT_DISABLED');
+    assert.equal((await add({ user_id: 504 })).body.registration_status, 'pending_activation');
+    assert.equal(db.prepare("SELECT enabled FROM user WHERE id=504").get().enabled, 'N');
+    const added = await add({ user_id: 501 });
+    assert.equal(added.status, 200);
+    assert.equal(added.body.credentials, null);
+    assert.equal(added.body.approval_status, 'approved');
+    assert.equal(added.body.already_registered, false);
+    assert.equal((await add({ user_id: 501 })).body.already_registered, true);
+    assert.deepEqual({ ...db.prepare('SELECT password,email,role_id FROM user WHERE id=501').get() },
+      { password: 'keep-me', email: null, role_id: 11 });
+    db.prepare("UPDATE health_event_registration SET status='cancelled' WHERE id=?").run(added.body.registration_id);
+    assert.equal((await add({ user_id: 501 })).body.registration_status, 'cancelled');
+    assert.equal((await search('sam.noemail')).body.rows[0].registration_status, 'cancelled');
+    db.exec("UPDATE health_event SET enabled='N' WHERE id=5");
+    assert.equal((await add({ user_id: 501 })).body.error, 'EVENT_INACTIVE');
+    assert.equal((await search('sam')).body.error, 'EVENT_INACTIVE');
+    db.exec("UPDATE health_event SET enabled='Y',end_date='2000-01-01' WHERE id=5");
+    assert.equal((await add({ user_id: 501 })).body.error, 'EVENT_INACTIVE');
+    const insert = db.prepare("INSERT INTO user(firstname,lastname,role_id,enabled) VALUES ('Sample','Bulk',11,'Y')");
+    for (let i = 0; i < 22; i++) insert.run();
+    const limited = (await search('Bulk', manager, 6)).body;
+    assert.equal(limited.rows.length, 20);
+    assert.equal(limited.has_more, true);
+  });
 });
