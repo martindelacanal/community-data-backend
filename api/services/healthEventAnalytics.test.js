@@ -394,6 +394,69 @@ test('attendance_by_day separates sign-ups, no-shows and unexpected arrivals', (
   assert.equal(day2.first_time_that_day, 0, 'Ana was already seen on day 1');
 });
 
+test('daily summary counts event-local creation, unique visitors and explicit arrival answers independently', () => {
+  const snapshot = buildSnapshot();
+  const day = '2026-08-08';
+  snapshot.event.end_date = '2026-08-10';
+  snapshot.registrations[0].created_at_local = '2026-07-31 23:59:59';
+  snapshot.registrations[1].created_at_local = day + ' 00:00:00';
+  snapshot.registrations[2].created_at_local = day + ' 23:59:59';
+  snapshot.registrations[2].status = 'cancelled';
+  snapshot.registrations[3].created_at_local = day + ' 09:00:00'; // Volunteer.
+  snapshot.questions.push({ id: 600, audience: 'beneficiary', question_type: 'single',
+    name_en: 'Did you have a registered appointment or walk-in?' });
+  snapshot.arrivalAnswers = [
+    { registration_id: 1, name_en: 'Walk-in', name_es: 'Sin cita (walk-in)' },
+    { registration_id: 2, name_en: 'Registered', name_es: 'Registrado' }
+  ];
+  snapshot.scans.push({ ...snapshot.scans[0], scan_id: 7 }); // Repeat entry by Ana.
+  const result = analytics.buildAnalytics(snapshot, NO_FILTERS, 'en');
+  assert.equal(result.has_arrival_question, true);
+  assert.deepEqual(result.daily_summary, [
+    { day, registrations_created: 2, unique_attendees: 2, preregistered_attendees: 1,
+      entry_checkin_people: 2, scans: 6, reported_walkins: 1, arrival_unknown: 0 },
+    { day: '2026-08-09', registrations_created: 0, unique_attendees: 1, preregistered_attendees: 1,
+      entry_checkin_people: 0, scans: 1, reported_walkins: 1, arrival_unknown: 0 },
+    { day: '2026-08-10', registrations_created: 0, unique_attendees: 0, preregistered_attendees: 0,
+      entry_checkin_people: 0, scans: 0, reported_walkins: 0, arrival_unknown: 0 }
+  ]);
+  const before = analytics.parseAnalyticsFilters({ from: '2026-07-31', to: '2026-07-31' });
+  const previous = analytics.buildAnalytics(snapshot, before, 'en');
+  assert.deepEqual(previous.daily_summary.map(r => [r.day, r.registrations_created]), [['2026-07-31', 1]]);
+  const filtered = analytics.parseAnalyticsFilters({ from: day, to: day, stand_ids: '2', scan_type: 'checkout' });
+  const checkout = analytics.buildAnalytics(snapshot, filtered, 'en');
+  assert.deepEqual(checkout.attendance_by_day.map(row => row.day), [day]);
+  assert.deepEqual(checkout.daily_summary[0], { day, registrations_created: 2, unique_attendees: 1,
+    preregistered_attendees: 1, entry_checkin_people: 0, scans: 1, reported_walkins: 1, arrival_unknown: 0 });
+  const exported = analytics.buildTable('attendance', snapshot, checkout, filtered, 'en');
+  assert.equal(exported.rows.length, 1);
+  assert.deepEqual(exported.rows[0].slice(9), [2, 1, 0, 1, 1, 0]);
+  const sundayResourceDesk = analytics.parseAnalyticsFilters({ from: '2026-08-09', to: '2026-08-09', stand_ids: '3' });
+  const sunday = analytics.buildAnalytics(snapshot, sundayResourceDesk, 'en').attendance_by_day;
+  assert.equal(sunday.length, 1);
+  assert.equal(sunday[0].attended, 1);
+  assert.equal(sunday[0].first_time_that_day, 0, 'this visitor already came on Saturday to another stand');
+});
+
+test('arrival is unknown for missing or ambiguous answers and unavailable when the event lacks the question', () => {
+  const snapshot = buildSnapshot();
+  let result = analytics.buildAnalytics(snapshot, NO_FILTERS, 'en');
+  assert.equal(result.has_arrival_question, false);
+  assert.equal(result.daily_summary[0].reported_walkins, null);
+  assert.equal(result.daily_summary[0].arrival_unknown, null);
+  const exported = analytics.buildTable('attendance', snapshot, result, NO_FILTERS, 'es');
+  assert.deepEqual(exported.rows[0].slice(-2), ['', '']);
+  snapshot.questions.push({ id: 123, audience: 'beneficiary', question_type: 'single',
+    name_es: '¿Tenías un turno registrado o viniste sin cita (walk-in)?' });
+  snapshot.arrivalAnswers = [
+    { registration_id: 1, name_en: 'Registered', name_es: 'Registrado' },
+    { registration_id: 1, name_en: 'Walk-in', name_es: 'Sin cita (walk-in)' }
+  ];
+  result = analytics.buildAnalytics(snapshot, NO_FILTERS, 'es');
+  assert.equal(result.daily_summary[0].reported_walkins, 0);
+  assert.equal(result.daily_summary[0].arrival_unknown, 2);
+});
+
 test('attendance_by_day separates cancelled-only appointments from no-shows', () => {
   const snapshot = buildSnapshot();
   snapshot.registrations.push({

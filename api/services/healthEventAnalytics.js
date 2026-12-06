@@ -244,6 +244,7 @@ async function loadRegistrations(eventId, timezone, eventStartDate) {
   const [rows] = await mysqlConnection.promise().query(
     `SELECT r.id AS registration_id, r.registration_role, r.status, r.source, r.contact_email,
             ${localExpr('r.submitted_at')} AS submitted_at_local,
+            ${localExpr('r.creation_date')} AS created_at_local,
             u.id AS user_id, u.firstname, u.lastname, u.email, u.username, u.phone, u.zipcode,
             u.household_size, u.enabled AS user_enabled, u.language AS app_language,
             DATE_FORMAT(u.date_of_birth, '%Y-%m-%d') AS date_of_birth,
@@ -275,7 +276,7 @@ async function loadRegistrations(eventId, timezone, eventStartDate) {
      LEFT JOIN ethnicity eth2 ON eth2.id = u.second_ethnicity_id
      LEFT JOIN language lang ON lang.id = u.language_id
      WHERE r.health_event_id = ?
-     ORDER BY r.id ASC`, [timezone, eventStartDate, eventId]);
+     ORDER BY r.id ASC`, [timezone, timezone, eventStartDate, eventId]);
   return rows;
 }
 
@@ -288,6 +289,42 @@ async function loadQuestions(eventId) {
      WHERE f.health_event_id = ? AND f.audience IN ('beneficiary','volunteer') AND q.question_type <> 'notice'
      ORDER BY f.audience, f.section_order, q.sort_order, q.id`, [eventId]);
   return questions;
+}
+
+function arrivalQuestionIds(questions) {
+  return questions.filter(q => q.audience === 'beneficiary' && q.question_type === 'single' && (
+    q.name_en?.trim().toLowerCase() === 'did you have a registered appointment or walk-in?' ||
+    q.name_es?.trim().toLowerCase() === '¿tenías un turno registrado o viniste sin cita (walk-in)?'
+  )).map(q => q.id);
+}
+
+// The answer is attached to the event registration; it has no visit or arrival date.
+async function loadArrivalAnswers(eventId, questionIds) {
+  if (!questionIds.length) return [];
+  const [answers] = await mysqlConnection.promise().query(
+    `SELECT a.registration_id, o.name_en, o.name_es
+     FROM health_event_answer a
+     JOIN health_event_registration r ON r.id = a.registration_id
+     LEFT JOIN health_event_answer_option ao ON ao.answer_id = a.id
+     LEFT JOIN health_event_question_option o ON o.id = ao.option_id AND o.question_id = a.question_id
+     WHERE r.health_event_id = ? AND r.registration_role = 'beneficiary' AND a.question_id IN (?)`,
+    [eventId, questionIds]);
+  return answers;
+}
+
+function arrivalByRegistration(answers) {
+  const labels = new Map([['registered', 'registered'], ['registrado', 'registered'],
+    ['walk-in', 'walkin'], ['sin cita (walk-in)', 'walkin']]);
+  const declarations = new Map();
+  for (const answer of answers) {
+    const choices = [answer.name_en, answer.name_es].filter(value => value?.trim())
+      .map(value => labels.get(value.trim().toLowerCase()));
+    const choice = choices.length && choices.every(value => value === choices[0]) ? choices[0] || null : null;
+    const id = answer.registration_id;
+    const conflicting = declarations.has(id) && declarations.get(id) !== choice;
+    declarations.set(id, conflicting ? null : choice);
+  }
+  return declarations;
 }
 
 /**
@@ -383,6 +420,7 @@ async function loadSnapshot(eventId, { withAnswers = false } = {}) {
     loadCheckoutAnswers(eventId),
     withAnswers ? loadRegistrationAnswers(eventId) : Promise.resolve([])
   ]);
+  const arrivalAnswers = await loadArrivalAnswers(eventId, arrivalQuestionIds(questions));
 
   return {
     event: {
@@ -402,6 +440,7 @@ async function loadSnapshot(eventId, { withAnswers = false } = {}) {
     registrations,
     questions,
     answers,
+    arrivalAnswers,
     checkoutAnswers
   };
 }
@@ -521,6 +560,58 @@ function answerValue(row, lang) {
   return row.other_text || '';
 }
 
+function buildDailySummary(snapshot, scans, filters, scheduledDays, attendedByDay, hasArrivalQuestion) {
+  const { start_date: start, end_date: end } = snapshot.event;
+  const days = new Set([...scheduledDays, ...attendedByDay.keys()]);
+  const first = filters.from && filters.from > start ? filters.from : start;
+  const last = filters.to && filters.to < end ? filters.to : end;
+  for (let date = Date.parse(first); date <= Date.parse(last); date += 86400000) {
+    days.add(new Date(date).toISOString().slice(0, 10));
+  }
+
+  const registrationsCreated = new Map();
+  const people = new Map();
+  for (const registration of snapshot.registrations) {
+    if (registration.registration_role !== 'beneficiary') continue;
+    people.set(registration.user_id, registration);
+    const day = toDateOnly(registration.created_at_local);
+    if (!day) continue;
+    registrationsCreated.set(day, (registrationsCreated.get(day) || 0) + 1);
+    // Pre-event registration can open months ahead. Show those days on request.
+    if (filters.from || filters.to || (day >= start && day <= end)) days.add(day);
+  }
+  const scanCounts = new Map();
+  const enteredByDay = new Map();
+  for (const scan of scans) {
+    scanCounts.set(scan.day, (scanCounts.get(scan.day) || 0) + 1);
+    if (scan.is_entry && scan.scan_type === 'checkin') {
+      increment(enteredByDay, scan.day, () => new Set()).add(scan.user_id);
+    }
+  }
+  const declarations = arrivalByRegistration(snapshot.arrivalAnswers || []);
+  return [...days].filter(day => (!filters.from || day >= filters.from) && (!filters.to || day <= filters.to))
+    .sort().map(day => {
+      const attendees = attendedByDay.get(day) || new Set();
+      let preregistered = 0;
+      let walkins = 0;
+      let unknown = 0;
+      for (const userId of attendees) {
+        const registration = people.get(userId);
+        const createdDay = toDateOnly(registration?.created_at_local);
+        if (createdDay && createdDay < day) preregistered++;
+        const arrival = declarations.get(registration?.registration_id);
+        if (arrival === 'walkin') walkins++;
+        if (!arrival) unknown++;
+      }
+      return {
+        day, registrations_created: registrationsCreated.get(day) || 0, unique_attendees: attendees.size,
+        preregistered_attendees: preregistered, entry_checkin_people: enteredByDay.get(day)?.size || 0,
+        scans: scanCounts.get(day) || 0, reported_walkins: hasArrivalQuestion ? walkins : null,
+        arrival_unknown: hasArrivalQuestion ? unknown : null
+      };
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Dashboard aggregates
 // ---------------------------------------------------------------------------
@@ -551,8 +642,7 @@ function buildAnalytics(snapshot, filters, lang) {
   // but their synthetic check-out time is kept out of the duration metrics.
   const dwellMinutes = visits.filter(v => v.minutes != null && !isAdministrativeCheckout(v)).map(v => v.minutes);
   const openVisits = visits.filter(v => !v.checkout && v.checkin.has_checkout).length;
-  // The client's definition: anyone who attended without a booked dental/vision
-  // appointment is a walk-in, regardless of how they registered.
+  // This legacy KPI uses the current schedule across all services and days.
   const usersWithAppointment = new Set(
     beneficiaryRegs.filter(r => r.booked_appointment_days).map(r => r.user_id));
   const walkins = Array.from(attendedUsers).filter(id => !usersWithAppointment.has(id)).length;
@@ -881,17 +971,20 @@ function buildAnalytics(snapshot, filters, lang) {
   for (const scan of scans) {
     increment(attendedByDay, scan.day, () => new Set()).add(scan.user_id);
   }
-  const allDays = Array.from(new Set([
-    ...signedUpByDay.keys(), ...attendedByDay.keys(), ...cancelledOnlyByDay.keys()
-  ])).sort();
-  const seenBefore = new Set();
-  const attendance_by_day = allDays.map(day => {
+  const hasArrivalQuestion = arrivalQuestionIds(snapshot.questions).length > 0;
+  const dailySummary = buildDailySummary(snapshot, scans, filters, signedUpByDay.keys(), attendedByDay, hasArrivalQuestion);
+  const firstDayByUser = new Map();
+  for (const scan of snapshot.scans) {
+    const firstDay = firstDayByUser.get(scan.user_id);
+    if (!firstDay || scan.day < firstDay) firstDayByUser.set(scan.user_id, scan.day);
+  }
+  const attendance_by_day = dailySummary.map(({ day }) => {
     const signedUp = signedUpByDay.get(day) || new Set();
     const attended = attendedByDay.get(day) || new Set();
     const cancelledOnly = cancelledOnlyByDay.get(day) || new Set();
     let newPeople = 0;
     for (const userId of attended) {
-      if (!seenBefore.has(userId)) { newPeople += 1; seenBefore.add(userId); }
+      if (firstDayByUser.get(userId) === day) newPeople++;
     }
     let matched = 0;
     let cancelled = 0;
@@ -954,6 +1047,8 @@ function buildAnalytics(snapshot, filters, lang) {
     stands_per_person,
     checkout_answers,
     attendance_by_day,
+    daily_summary: dailySummary,
+    has_arrival_question: hasArrivalQuestion,
     options,
     generated_at: new Date().toISOString()
   };
@@ -1022,7 +1117,7 @@ function buildSummaryTable(analytics, lang) {
     [label(lang, 'Participants scanned at least once', 'Participantes con al menos un escaneo'), k.attended_beneficiaries],
     [label(lang, 'Registered with no scan in this selection', 'Registrados sin escaneos en esta selección'), k.registered_without_scans],
     [label(lang, 'Attended with a booked appointment', 'Asistieron con cita reservada'), k.attended_with_appointment],
-    [label(lang, 'Walk-ins (attended without an appointment)', 'Walk-ins (asistieron sin cita)'), k.walkins],
+    [label(lang, 'Attendees without a booked appointment on the current schedule', 'Asistentes sin turno reservado en la agenda actual'), k.walkins],
     [label(lang, 'Total scans', 'Escaneos totales'), k.total_scans],
     [label(lang, 'Check-ins', 'Check-ins'), k.checkins],
     [label(lang, 'Check-outs', 'Check-outs'), k.checkouts],
@@ -1107,13 +1202,25 @@ function buildAttendanceTable(analytics, lang) {
     label(lang, 'No-show', 'No asistieron'),
     label(lang, 'Cancelled', 'Cancelaron'),
     label(lang, 'Attended without signing up for this day', 'Asistieron sin anotarse para este día'),
-    label(lang, 'First day on site', 'Primer día en el lugar')
+    label(lang, 'First day on site', 'Primer día en el lugar'),
+    label(lang, 'Participant registrations created that day', 'Inscripciones de participantes creadas ese día'),
+    label(lang, 'Attendees registered before that day', 'Asistentes inscritos antes de ese día'),
+    label(lang, 'People checked in at entry', 'Personas con check-in de entrada'),
+    label(lang, 'Scans', 'Escaneos'),
+    label(lang, 'Attendees reporting a walk-in on the event form', 'Asistentes que declararon venir sin cita en la ficha del evento'),
+    label(lang, 'Attendees without a clear arrival answer', 'Asistentes sin respuesta clara sobre su llegada')
   ];
-  const rows = analytics.attendance_by_day.map(row => [
-    row.day, row.signed_up, row.attended, row.signed_up_and_attended,
-    row.show_rate == null ? '' : row.show_rate,
-    row.no_show, row.cancelled, row.walk_in_or_other_day, row.first_time_that_day
-  ]);
+  const dailyByDate = new Map(analytics.daily_summary.map(row => [row.day, row]));
+  const rows = analytics.attendance_by_day.map(row => {
+    const daily = dailyByDate.get(row.day);
+    return [
+      row.day, row.signed_up, row.attended, row.signed_up_and_attended,
+      row.show_rate == null ? '' : row.show_rate,
+      row.no_show, row.cancelled, row.walk_in_or_other_day, row.first_time_that_day,
+      daily.registrations_created, daily.preregistered_attendees, daily.entry_checkin_people, daily.scans,
+      daily.reported_walkins ?? '', daily.arrival_unknown ?? ''
+    ];
+  });
   return { key: 'attendance', title: label(lang, 'Attendance by day', 'Asistencia por día'), headers, rows };
 }
 
