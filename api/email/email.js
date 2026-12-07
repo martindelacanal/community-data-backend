@@ -13,7 +13,7 @@ let transporter = nodemailer.createTransport({
   service: 'gmail',
   auth: {
     user: 'bienestarcommunity@gmail.com',
-    pass: 'auag ynko amyv rsuj' // Asegúrate de usar una contraseña de aplicación válida
+    pass: process.env.GMAIL_PW // Asegúrate de usar una contraseña de aplicación válida
   }
 });
 
@@ -47,91 +47,68 @@ async function createPasswordProtectedZipExcel(excelRawData, excelNewRegistratio
   });
 }
 
-async function sendEmailWithExcelAttachment(subject, message, excelRawData, excelNewRegistrations, summaryObject, excelAllNewRegistrations, password, emails, extraZipFiles = []) {
-  return new Promise(async (resolve) => {
-    try {
-      const zipContent = await createPasswordProtectedZipExcel(excelRawData, excelNewRegistrations, summaryObject, excelAllNewRegistrations, password, extraZipFiles);
-      const date = moment().tz("America/Los_Angeles").format("MM-DD-YYYY");
-      const zipFilename = `community-data-${date}.zip`;
-      const reportData = summaryObject ? summaryObject.emailReportData : null;
-
-      const fullHtmlMessage = buildReportEmailHtml(subject, message, reportData, zipFilename);
-      const fullTextMessage = buildReportEmailText(message, reportData);
-
-      let mailOptions = {
-        from: 'bienestarcommunity@gmail.com',
-        to: emails.join(', '),
-        subject: subject,
-        text: fullTextMessage,
-        html: fullHtmlMessage,
-        attachments: [
-          {
-            filename: zipFilename,
-            content: zipContent
-          }
-        ]
-      };
-
-      transporter.sendMail(mailOptions, async (err, info) => {
-        if (err) {
-          console.log(`error sendEmail to ${emails.join(', ')}: `, err);
-          resolve({ error: err, status: 500 });
-        } else {
-          console.log(`Email enviado to ${emails.join(', ')}: ` + info.response);
-          resolve({ error: null, status: 200 });
-        }
-      });
-
-    } catch (error) {
-      console.log(`error catch email to ${emails.join(', ')}: `, error);
-      resolve({ error: error, status: 500 });
-    }
-  });
+function reportMailResult(emails, info, transportError) {
+  // A rejected DATA command or connection loss provides no final acceptance,
+  // even when some RCPT commands already succeeded.
+  const normalized = values => new Set((values || []).map(value =>
+    String(value?.address || value).trim().toLowerCase()
+  ));
+  const acceptedAddresses = normalized(transportError ? [] : info?.accepted);
+  const rejectedAddresses = normalized(transportError?.rejected || info?.rejected);
+  const accepted = [];
+  const rejected = [];
+  const unconfirmed = [];
+  for (const email of emails) {
+    const address = String(email || '').trim().toLowerCase();
+    if (rejectedAddresses.has(address)) rejected.push(email);
+    else if (acceptedAddresses.has(address)) accepted.push(email);
+    else unconfirmed.push(email);
+  }
+  let error = transportError || null;
+  if (!error && (rejected.length || unconfirmed.length || !accepted.length)) {
+    error = info?.rejectedErrors?.[0] || Object.assign(new Error('Incomplete SMTP acceptance'), { code: 'EINCOMPLETE' });
+  }
+  return { status: error ? 500 : 200, error, accepted, rejected, unconfirmed, messageId: info?.messageId || null };
 }
 
-// Send a scheduled report email with each workbook attached as an individual,
-// non password-protected file (used for the admin reports). `attachments` is an
-// array of { filename, content(Buffer) }. The branded HTML/summary body is the
-// same as the zipped variant; only the attachment presentation differs.
+async function sendEmailWithExcelAttachment(subject, message, excelRawData, excelNewRegistrations, summaryObject, excelAllNewRegistrations, password, emails, extraZipFiles = []) {
+  try {
+    const zipContent = await createPasswordProtectedZipExcel(excelRawData, excelNewRegistrations, summaryObject, excelAllNewRegistrations, password, extraZipFiles);
+    const date = moment().tz("America/Los_Angeles").format("MM-DD-YYYY");
+    const zipFilename = `community-data-${date}.zip`;
+    const reportData = summaryObject ? summaryObject.emailReportData : null;
+    const info = await transporter.sendMail({
+      from: 'bienestarcommunity@gmail.com',
+      to: emails.join(', '),
+      subject,
+      text: buildReportEmailText(message, reportData),
+      html: buildReportEmailHtml(subject, message, reportData, zipFilename),
+      attachments: [{ filename: zipFilename, content: zipContent }]
+    });
+    return reportMailResult(emails, info);
+  } catch (error) {
+    return reportMailResult(emails, null, error);
+  }
+}
+
 async function sendReportEmailWithSeparateAttachments(subject, message, attachments, summaryObject, emails) {
-  return new Promise((resolve) => {
-    try {
-      const validAttachments = (Array.isArray(attachments) ? attachments : []).filter(
-        (file) => file && file.filename && file.content !== undefined && file.content !== null
-      );
-
-      const reportData = summaryObject ? summaryObject.emailReportData : null;
-      const fullHtmlMessage = buildReportEmailHtmlSeparate(
-        subject,
-        message,
-        reportData,
-        validAttachments.map((file) => file.filename)
-      );
-      const fullTextMessage = buildReportEmailText(message, reportData);
-
-      let mailOptions = {
-        from: 'bienestarcommunity@gmail.com',
-        to: emails.join(', '),
-        subject: subject,
-        text: fullTextMessage,
-        html: fullHtmlMessage,
-        attachments: validAttachments
-      };
-
-      transporter.sendMail(mailOptions, (err, info) => {
-        if (err) {
-          console.log(`error sendReportEmail to ${emails.join(', ')}: `, err);
-          resolve({ error: err, status: 500 });
-        } else {
-          console.log(`Email enviado to ${emails.join(', ')}: ` + info.response);
-          resolve({ error: null, status: 200 });
-        }
-      });
-    } catch (error) {
-      console.log(`error catch email to ${emails.join(', ')}: `, error);
-      resolve({ error: error, status: 500 });
-    }
-  });
+  try {
+    const validAttachments = (Array.isArray(attachments) ? attachments : []).filter(
+      file => file && file.filename && file.content !== undefined && file.content !== null
+    );
+    const reportData = summaryObject ? summaryObject.emailReportData : null;
+    const info = await transporter.sendMail({
+      from: 'bienestarcommunity@gmail.com',
+      to: emails.join(', '),
+      subject,
+      text: buildReportEmailText(message, reportData),
+      html: buildReportEmailHtmlSeparate(subject, message, reportData, validAttachments.map(file => file.filename)),
+      attachments: validAttachments
+    });
+    return reportMailResult(emails, info);
+  } catch (error) {
+    return reportMailResult(emails, null, error);
+  }
 }
 
 // ---------------------------------------------------------------------------

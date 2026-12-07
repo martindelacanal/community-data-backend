@@ -9,6 +9,7 @@ const schedule = require('node-schedule');
 const { RecurrenceRule } = require('node-schedule');
 
 const logger = require('./api/utils/logger.js');
+const { runScheduledReports } = require('./api/services/scheduledReportDelivery');
 const email = require('./api/email/email.js');
 const { processDueConfirmations } = require('./api/services/healthEventConfirmation');
 const { processQueue: processParticipantEmailQueue } = require('./api/services/healthEventParticipantEmails');
@@ -511,348 +512,69 @@ async function getSummaryExcel(from_date, to_date, client_id, excelRawData) {
     return { excelBuffer: excelBuffer, emailReportData: emailReportData, newUserIds: newUserIds };
 }
 
-// schedule.scheduleJob('*/5 * * * *', async () => { // Se ejecuta cada 5 minutos
-// schedule.scheduleJob('* * * * *', async () => { // Se ejecuta cada minuto
-// schedule.scheduleJob('0 0 * * 1', async () => { // Se ejecuta cada lunes a medianoche
-// Create a rule for Mondays at midnight in Los Angeles time
-const rule = new RecurrenceRule();
-rule.dayOfWeek = 1; // Monday (0 is Sunday)
-rule.hour = 0;      // Midnight
-rule.minute = 0;
-rule.tz = 'America/Los_Angeles';
+const adminReportEmail = 'administration@bienestariswellbeing.org';
 
-// New rule for Sunday at 6:00 PM for administration email
-const adminRule = new RecurrenceRule();
-adminRule.dayOfWeek = 0; // Sunday (0 is Sunday)
-adminRule.hour = 22;     // 10:00 PM
-adminRule.minute = 0;
-adminRule.tz = 'America/Los_Angeles';
-
-// Schedule for administration email (Sunday 6:00 PM)
-schedule.scheduleJob(adminRule, async () => {
-    const adminEmail = 'administration@bienestariswellbeing.org';
-
-    const [adminClients] = await mysqlConnection.promise().query(
-        `SELECT ce.client_id, c.name AS client_name
+async function findReportRecipients(audience) {
+    const operator = audience === 'admin' ? '=' : '!=';
+    const [rows] = await mysqlConnection.promise().query(
+        `SELECT ce.id AS recipient_id, ce.email, ce.client_id, c.name AS client_name
          FROM client_email AS ce
          INNER JOIN client AS c ON ce.client_id = c.id
-         WHERE ce.email = ? AND ce.enabled = 'Y'
-         ORDER BY ce.client_id`,
-        [adminEmail]
+         WHERE ce.enabled = 'Y' AND ce.email ${operator} ?
+         ORDER BY ce.client_id, ce.id`,
+        [adminReportEmail]
     );
+    return rows;
+}
 
-    if (adminClients.length > 0) {
-        // Calculate date range for previous week (Monday through Sunday)
-        let today = moment().tz("America/Los_Angeles");
-        // This runs Sunday PM, so week is Mon (today-6d) to Sun (today)
-        let lastMonday = today.clone().subtract(6, 'days').startOf('day'); // Monday 00:00:00 LA time
-        let lastSunday = today.clone().endOf('day'); // Sunday 23:59:59 LA time
-
-        // Format dates for database query (including time)
-        let from_date_db = lastMonday.format("YYYY-MM-DD HH:mm:ss");
-        let to_date_db = lastSunday.format("YYYY-MM-DD HH:mm:ss");
-
-        // Format dates for display
-        let formatted_from_date_display = lastMonday.format("MM-DD-YYYY");
-        let formatted_to_date_display = lastSunday.format("MM-DD-YYYY");
-
-        // Send an email for EACH client
-        for (const client of adminClients) {
-            let date = moment().tz("America/Los_Angeles").format("MM-DD-YYYY"); // Use current date for report name consistency
-
-            // Message for email
-            const message = `Dear recipient,\n\nAttached you will find the Bienestar Community report for ${date}. The report covers the period from ${formatted_from_date_display} to ${formatted_to_date_display}. The files are attached separately and open directly, without a password.\n\nBest regards,\nBienestar Community Team`;
-            const subject = `Bienestar Community report for ${client.client_name} - ${date}`;
-
-            // Generate reports for this specific client using full date-time range
-            const excelRawData = await getRawDataExcel(from_date_db, to_date_db, client.client_id);
-
-            if (excelRawData && excelRawData.length > 0) {
-                const summaryObject = await getSummaryExcel(
-                    lastMonday.format("YYYY-MM-DD"),
-                    lastSunday.format("YYYY-MM-DD"),
-                    client.client_id,
-                    excelRawData);
-
-                if (summaryObject && summaryObject.excelBuffer && summaryObject.emailReportData) {
-                    const newRegistrationOptions = { newUserIds: summaryObject.newUserIds };
-                    const excelNewRegistrations = await getNewRegistrationsWithoutHealthInsuranceExcel(excelRawData, lastMonday.format("YYYY-MM-DD"), lastSunday.format("YYYY-MM-DD"), newRegistrationOptions);
-                    const excelAllNewRegistrations = await getNewRegistrationsExcel(excelRawData, lastMonday.format("YYYY-MM-DD"), lastSunday.format("YYYY-MM-DD"), newRegistrationOptions);
-                    const specificReportFiles = await buildSpecificReportZipFiles(client.client_id, lastMonday.format("YYYY-MM-DD"), lastSunday.format("YYYY-MM-DD"));
-
-                    // Admin recipient: send each workbook as an individual, non
-                    // password-protected attachment so the files open directly.
-                    const adminAttachments = [
-                        { filename: 'raw-data.xlsx', content: excelRawData },
-                        { filename: 'new-registrations-without-health-insurance.xlsx', content: excelNewRegistrations },
-                        { filename: 'new-registrations.xlsx', content: excelAllNewRegistrations },
-                        { filename: 'summary.xlsx', content: summaryObject.excelBuffer },
-                        ...specificReportFiles.map(file => ({ filename: file.name, content: file.content }))
-                    ];
-
-                    await email.sendReportEmailWithSeparateAttachments(subject, message, adminAttachments, summaryObject, [adminEmail]);
-                } else {
-                    logger.warn(`No summary data generated for client ${client.client_name} (${client.client_id}) for period ${formatted_from_date_display} to ${formatted_to_date_display}. Skipping email.`);
-                }
-            } else {
-                logger.warn(`No raw data found for client ${client.client_name} (${client.client_id}) for period ${formatted_from_date_display} to ${formatted_to_date_display}. Skipping email.`);
-            }
-        }
+async function sendScheduledReport({ frequency, audience, period, clientId, clientName, emails }) {
+    const { fromDate, toDate, label, displayRange } = period;
+    const monthly = frequency === 'monthly';
+    const admin = audience === 'admin';
+    const subject = `${monthly ? 'Monthly ' : ''}Bienestar Community report for ${clientName} - ${label}`;
+    const attachmentNote = admin
+        ? 'The files are attached separately and open directly, without a password.'
+        : 'The file is password protected.';
+    const message = `Dear recipient,\n\nAttached you will find the ${monthly ? 'monthly ' : ''}Bienestar Community report for ${label}. The report covers the period ${displayRange}. ${attachmentNote}\n\nBest regards,\nBienestar Community Team`;
+    const raw = await getRawDataExcel(`${fromDate} 00:00:00`, `${toDate} 23:59:59`, clientId);
+    if (!raw?.length) throw Object.assign(new Error('No raw report'), { code: 'ENORAWDATA' });
+    const summary = await getSummaryExcel(fromDate, toDate, clientId, raw);
+    if (!summary?.excelBuffer || !summary.emailReportData) {
+        throw Object.assign(new Error('No summary report'), { code: 'ENOSUMMARY' });
     }
-});
-
-schedule.scheduleJob(rule, async () => {
-    const password = 'bienestarcommunity';
-    const [rows_emails] = await mysqlConnection.promise().query(
-        `SELECT ce.email, ce.client_id, c.name as client_name
-        FROM client_email AS ce
-        INNER JOIN client AS c ON ce.client_id = c.id
-        WHERE ce.enabled = 'Y' AND ce.email != 'administration@bienestariswellbeing.org'
-        ORDER BY ce.client_id`
+    const options = { newUserIds: summary.newUserIds };
+    const uninsured = await getNewRegistrationsWithoutHealthInsuranceExcel(raw, fromDate, toDate, options);
+    const registrations = await getNewRegistrationsExcel(raw, fromDate, toDate, options);
+    const specific = await buildSpecificReportZipFiles(clientId, fromDate, toDate);
+    if (admin) {
+        return email.sendReportEmailWithSeparateAttachments(subject, message, [
+            { filename: 'raw-data.xlsx', content: raw },
+            { filename: 'new-registrations-without-health-insurance.xlsx', content: uninsured },
+            { filename: 'new-registrations.xlsx', content: registrations },
+            { filename: 'summary.xlsx', content: summary.excelBuffer },
+            ...specific.map(file => ({ filename: file.name, content: file.content }))
+        ], summary, emails);
+    }
+    return email.sendEmailWithExcelAttachment(
+        subject, message, raw, uninsured, summary, registrations, 'bienestarcommunity', emails, specific
     );
-    if (rows_emails.length > 0) {
-        // Calculate from_date and to_date for previous complete week
-        let today = moment().tz("America/Los_Angeles"); // This is Monday 00:00:00
+}
 
-        // Last Monday (7 days ago)
-        let lastMonday = today.clone().subtract(7, 'days').startOf('day'); // Previous Monday 00:00:00 LA time
+function scheduleReports(frequency, audience, dayOfWeek, hour) {
+    const rule = new RecurrenceRule();
+    rule.dayOfWeek = dayOfWeek;
+    rule.hour = hour;
+    rule.minute = 0;
+    rule.tz = 'America/Los_Angeles';
+    schedule.scheduleJob(rule, scheduledDate => runScheduledReports({
+        scheduledDate, frequency, audience, findRecipients: findReportRecipients, send: sendScheduledReport, logger
+    }));
+}
 
-        // Last Sunday (yesterday)
-        let lastSunday = today.clone().subtract(1, 'days').endOf('day'); // Previous Sunday 23:59:59 LA time
-
-        // Format dates for database query (including time)
-        let from_date_db = lastMonday.format("YYYY-MM-DD HH:mm:ss");
-        let to_date_db = lastSunday.format("YYYY-MM-DD HH:mm:ss");
-
-        // Format dates for display in message
-        let formatted_from_date_display = lastMonday.format("MM-DD-YYYY");
-        let formatted_to_date_display = lastSunday.format("MM-DD-YYYY");
-
-        const emailsByClient = {};
-        rows_emails.forEach(row => {
-            if (!emailsByClient[row.client_id]) {
-                emailsByClient[row.client_id] = {
-                    name: row.client_name,
-                    emails: []
-                };
-            }
-            emailsByClient[row.client_id].emails.push(row.email);
-        });
-
-        let date = today.format("MM-DD-YYYY");
-        const messageBody = `Dear recipient,\n\nAttached you will find the Bienestar Community report for ${date}. The report covers the period from ${formatted_from_date_display} to ${formatted_to_date_display}. The file is password protected.\n\nBest regards,\nBienestar Community Team`;
-
-        for (const clientId in emailsByClient) {
-            const clientData = emailsByClient[clientId];
-            const subject = `Bienestar Community report for ${clientData.name} - ${date}`;
-
-            const excelRawData = await getRawDataExcel(from_date_db, to_date_db, clientId);
-
-            if (excelRawData && excelRawData.length > 0) {
-                const summaryObject = await getSummaryExcel(
-                    lastMonday.format("YYYY-MM-DD"),
-                    lastSunday.format("YYYY-MM-DD"),
-                    clientId,
-                    excelRawData);
-
-                if (summaryObject && summaryObject.excelBuffer && summaryObject.emailReportData) {
-                    const newRegistrationOptions = { newUserIds: summaryObject.newUserIds };
-                    const excelNewRegistrations = await getNewRegistrationsWithoutHealthInsuranceExcel(excelRawData, lastMonday.format("YYYY-MM-DD"), lastSunday.format("YYYY-MM-DD"), newRegistrationOptions);
-                    const excelAllNewRegistrations = await getNewRegistrationsExcel(excelRawData, lastMonday.format("YYYY-MM-DD"), lastSunday.format("YYYY-MM-DD"), newRegistrationOptions);
-                    const specificReportFiles = await buildSpecificReportZipFiles(clientId, lastMonday.format("YYYY-MM-DD"), lastSunday.format("YYYY-MM-DD"));
-
-                    await email.sendEmailWithExcelAttachment(subject, messageBody, excelRawData, excelNewRegistrations, summaryObject, excelAllNewRegistrations, password, clientData.emails, specificReportFiles);
-                } else {
-                    logger.warn(`No summary data generated for client ${clientData.name} (${clientId}) for period ${formatted_from_date_display} to ${formatted_to_date_display}. Skipping email.`);
-                }
-            } else {
-                logger.warn(`No raw data found for client ${clientData.name} (${clientId}) for period ${formatted_from_date_display} to ${formatted_to_date_display}. Skipping email.`);
-            }
-        }
-    }
-});
-
-// Monthly client reports - Runs every Monday, checks if it's first Monday of month
-const monthlyClientRule = new RecurrenceRule();
-monthlyClientRule.dayOfWeek = 1;   // Lunes
-monthlyClientRule.hour = 0;   // 00:00
-monthlyClientRule.minute = 0;
-monthlyClientRule.tz = 'America/Los_Angeles';
-
-schedule.scheduleJob(monthlyClientRule, async () => {
-    const today = moment().tz("America/Los_Angeles");
-    const dayOfMonth = today.date();
-
-    // Check if this is the first Monday of the month (days 1-7)
-    if (dayOfMonth <= 7) {
-        const password = 'bienestarcommunity';
-        const [rows_emails] = await mysqlConnection.promise().query(
-            `SELECT ce.email, ce.client_id, c.name as client_name
-            FROM client_email AS ce
-            INNER JOIN client AS c ON ce.client_id = c.id
-            WHERE ce.enabled = 'Y' AND ce.email != 'administration@bienestariswellbeing.org'
-            ORDER BY ce.client_id`
-        );
-
-        if (rows_emails.length > 0) {
-            let prevMonth = today.clone().subtract(1, 'month');
-            let firstDayOfMonth = prevMonth.clone().startOf('month');
-            let firstMonday = firstDayOfMonth.clone();
-            while (firstMonday.day() !== 1) {
-                firstMonday.subtract(1, 'day');
-            }
-            firstMonday = firstMonday.startOf('day');
-
-            let lastDayOfMonth = prevMonth.clone().endOf('month');
-            let lastSunday = lastDayOfMonth.clone();
-            while (lastSunday.day() !== 0) {
-                lastSunday.add(1, 'day');
-            }
-            lastSunday = lastSunday.endOf('day');
-
-            let from_date_db = firstMonday.format("YYYY-MM-DD HH:mm:ss");
-            let to_date_db = lastSunday.format("YYYY-MM-DD HH:mm:ss");
-
-            let formatted_from_date_display = firstMonday.format("MM-DD-YYYY");
-            let formatted_to_date_display = lastSunday.format("MM-DD-YYYY");
-
-            let monthName = prevMonth.format("MMMM");
-            let year = prevMonth.format("YYYY");
-            const summaryFromDate = firstMonday.format("YYYY-MM-DD");
-            const summaryToDate = lastSunday.format("YYYY-MM-DD");
-
-            const messageBody = `Dear recipient,\n\nAttached you will find the monthly Bienestar Community report for ${monthName} ${year}. The report covers the period from ${formatted_from_date_display} to ${formatted_to_date_display}. The file is password protected.\n\nBest regards,\nBienestar Community Team`;
-
-            const emailsByClient = {};
-            rows_emails.forEach(row => {
-                if (!emailsByClient[row.client_id]) {
-                    emailsByClient[row.client_id] = {
-                        name: row.client_name,
-                        emails: []
-                    };
-                }
-                emailsByClient[row.client_id].emails.push(row.email);
-            });
-
-            for (const clientId in emailsByClient) {
-                const clientData = emailsByClient[clientId];
-                const subject = `Monthly Bienestar Community report for ${clientData.name} - ${monthName} ${year}`;
-
-                const excelRawData = await getRawDataExcel(from_date_db, to_date_db, clientId);
-
-                if (excelRawData && excelRawData.length > 0) {
-                    const summaryObject = await getSummaryExcel(
-                        summaryFromDate,
-                        summaryToDate,
-                        clientId,
-                        excelRawData);
-
-                    if (summaryObject && summaryObject.excelBuffer && summaryObject.emailReportData) {
-                        const newRegistrationOptions = { newUserIds: summaryObject.newUserIds };
-                        const excelNewRegistrations = await getNewRegistrationsWithoutHealthInsuranceExcel(excelRawData, summaryFromDate, summaryToDate, newRegistrationOptions);
-                        const excelAllNewRegistrations = await getNewRegistrationsExcel(excelRawData, summaryFromDate, summaryToDate, newRegistrationOptions);
-                        const specificReportFiles = await buildSpecificReportZipFiles(clientId, summaryFromDate, summaryToDate);
-
-                        await email.sendEmailWithExcelAttachment(subject, messageBody, excelRawData, excelNewRegistrations, summaryObject, excelAllNewRegistrations, password, clientData.emails, specificReportFiles);
-                    } else {
-                        logger.warn(`No summary data generated for client ${clientData.name} (${clientId}) for period ${formatted_from_date_display} to ${formatted_to_date_display} (Monthly). Skipping email.`);
-                    }
-                } else {
-                    logger.warn(`No raw data found for client ${clientData.name} (${clientId}) for period ${formatted_from_date_display} to ${formatted_to_date_display} (Monthly). Skipping email.`);
-                }
-            }
-        }
-    }
-});
-
-// Monthly admin reports rule
-const firstSundayAdminRule = new RecurrenceRule();
-firstSundayAdminRule.dayOfWeek = 0; // Domingo
-firstSundayAdminRule.hour = 22; // 22:00
-firstSundayAdminRule.minute = 0;
-firstSundayAdminRule.tz = 'America/Los_Angeles';
-
-schedule.scheduleJob(firstSundayAdminRule, async () => {
-    const today = moment().tz("America/Los_Angeles");
-
-    if (today.date() > 7) { return; } // Only run on the first Sunday of the month
-
-    const adminEmail = 'administration@bienestariswellbeing.org';
-
-    const [adminClients] = await mysqlConnection.promise().query(
-        `SELECT ce.client_id, c.name AS client_name
-         FROM client_email AS ce
-         INNER JOIN client AS c ON ce.client_id = c.id
-         WHERE ce.email = ? AND ce.enabled = 'Y'
-         ORDER BY ce.client_id`,
-        [adminEmail]
-    );
-
-    if (adminClients.length > 0) {
-        // For the monthly admin report, the range is the *current* month up to this first Sunday.
-        // This seems to be the logic from the original code for the "Monthly admin reports rule"
-        // which calculates based on `today` being the first Sunday.
-        // If the intention was for the *previous* full month, the date logic would need to mirror `monthlyClientRule`.
-        // Assuming current month up to the first Sunday:
-        let firstDayOfCurrentMonth = today.clone().startOf('month');
-        let reportFirstMonday = firstDayOfCurrentMonth.clone();
-        while (reportFirstMonday.day() !== 1) { // 1 is Monday
-            reportFirstMonday.subtract(1, 'day'); // Go to the Monday of or before the 1st of the month
-        }
-        reportFirstMonday = reportFirstMonday.startOf('day');
-
-        let reportLastSunday = today.clone().endOf('day'); // Report up to "today" (the first Sunday)
-
-        let from_date_db = reportFirstMonday.format("YYYY-MM-DD HH:mm:ss");
-        let to_date_db = reportLastSunday.format("YYYY-MM-DD HH:mm:ss");
-
-        let formatted_from_date_display = reportFirstMonday.format("MM-DD-YYYY");
-        let formatted_to_date_display = reportLastSunday.format("MM-DD-YYYY");
-
-        let monthName = today.format("MMMM"); // Current month name
-        let year = today.format("YYYY");
-        const summaryFromDate = reportFirstMonday.format("YYYY-MM-DD");
-        const summaryToDate = reportLastSunday.format("YYYY-MM-DD");
-
-        for (const client of adminClients) {
-            const message = `Dear recipient,\n\nAttached you will find the monthly Bienestar Community report for ${monthName} ${year}. The report covers the period from ${formatted_from_date_display} to ${formatted_to_date_display}. The files are attached separately and open directly, without a password.\n\nBest regards,\nBienestar Community Team`;
-            const subject = `Monthly Bienestar Community report for ${client.client_name} - ${monthName} ${year}`;
-
-            const excelRawData = await getRawDataExcel(from_date_db, to_date_db, client.client_id);
-
-            if (excelRawData && excelRawData.length > 0) {
-                const summaryObject = await getSummaryExcel(
-                    summaryFromDate,
-                    summaryToDate,
-                    client.client_id,
-                    excelRawData);
-
-                if (summaryObject && summaryObject.excelBuffer && summaryObject.emailReportData) {
-                    const newRegistrationOptions = { newUserIds: summaryObject.newUserIds };
-                    const excelNewRegistrations = await getNewRegistrationsWithoutHealthInsuranceExcel(excelRawData, summaryFromDate, summaryToDate, newRegistrationOptions);
-                    const excelAllNewRegistrations = await getNewRegistrationsExcel(excelRawData, summaryFromDate, summaryToDate, newRegistrationOptions);
-                    const specificReportFiles = await buildSpecificReportZipFiles(client.client_id, summaryFromDate, summaryToDate);
-
-                    // Admin recipient: send each workbook as an individual, non
-                    // password-protected attachment so the files open directly.
-                    const adminAttachments = [
-                        { filename: 'raw-data.xlsx', content: excelRawData },
-                        { filename: 'new-registrations-without-health-insurance.xlsx', content: excelNewRegistrations },
-                        { filename: 'new-registrations.xlsx', content: excelAllNewRegistrations },
-                        { filename: 'summary.xlsx', content: summaryObject.excelBuffer },
-                        ...specificReportFiles.map(file => ({ filename: file.name, content: file.content }))
-                    ];
-
-                    await email.sendReportEmailWithSeparateAttachments(subject, message, adminAttachments, summaryObject, [adminEmail]);
-                } else {
-                    logger.warn(`No summary data generated for admin client ${client.client_name} (${client.client_id}) for period ${formatted_from_date_display} to ${formatted_to_date_display} (Monthly Admin). Skipping email.`);
-                }
-            } else {
-                logger.warn(`No raw data found for admin client ${client.client_name} (${client.client_id}) for period ${formatted_from_date_display} to ${formatted_to_date_display} (Monthly Admin). Skipping email.`);
-            }
-        }
-    }
-});
+scheduleReports('weekly', 'admin', 0, 22);
+scheduleReports('weekly', 'client', 1, 0);
+scheduleReports('monthly', 'admin', 0, 22);
+scheduleReports('monthly', 'client', 1, 0);
 
 const healthMetricsDriveSyncRule = new RecurrenceRule();
 healthMetricsDriveSyncRule.hour = [12, 18];
