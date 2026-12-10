@@ -9,10 +9,11 @@ archiver.registerFormat('zip-encrypted', archiverZipEncrypted);
 const { parse } = require('csv-parse/sync');
 
 // Configuración del transporte de nodemailer
-let transporter = nodemailer.createTransport({
+const gmailUser = process.env.GMAIL_USER?.trim() || 'bienestarcommunity@gmail.com';
+const transporter = nodemailer.createTransport({
   service: 'gmail',
   auth: {
-    user: 'bienestarcommunity@gmail.com',
+    user: gmailUser,
     pass: process.env.GMAIL_PW // Asegúrate de usar una contraseña de aplicación válida
   }
 });
@@ -78,7 +79,7 @@ async function sendEmailWithExcelAttachment(subject, message, excelRawData, exce
     const zipFilename = `community-data-${date}.zip`;
     const reportData = summaryObject ? summaryObject.emailReportData : null;
     const info = await transporter.sendMail({
-      from: 'bienestarcommunity@gmail.com',
+      from: gmailUser,
       to: emails.join(', '),
       subject,
       text: buildReportEmailText(message, reportData),
@@ -98,7 +99,7 @@ async function sendReportEmailWithSeparateAttachments(subject, message, attachme
     );
     const reportData = summaryObject ? summaryObject.emailReportData : null;
     const info = await transporter.sendMail({
-      from: 'bienestarcommunity@gmail.com',
+      from: gmailUser,
       to: emails.join(', '),
       subject,
       text: buildReportEmailText(message, reportData),
@@ -409,7 +410,7 @@ async function sendTicketEmail(formData, products, images, emails) {
 
     // Mail options
     let mailOptions = {
-      from: 'bienestarcommunity@gmail.com',
+      from: gmailUser,
       to: emails.join(', '),
       subject: 'New Donation Ticket Uploaded',
       text: message,
@@ -599,7 +600,7 @@ async function sendVolunteerConfirmation(volunteerEmail, locationCity, language)
     const { subject, html, text } = buildVolunteerConfirmationContent(locationCity, date, language);
 
     const mailOptions = {
-      from: 'bienestarcommunity@gmail.com',
+      from: gmailUser,
       to: volunteerEmail,
       subject: subject,
       text: text,
@@ -902,7 +903,7 @@ async function sendVolunteerRegistrationNotification(volunteerData, recipients, 
     for (const lang of Object.keys(groups)) {
       const content = buildVolunteerNotificationContent(volunteerData, lang, signatureCid);
       const mailOptions = {
-        from: 'bienestarcommunity@gmail.com',
+        from: gmailUser,
         to: groups[lang].join(', '),
         subject: content.subject,
         text: content.text,
@@ -942,7 +943,7 @@ async function sendVolunteerRegistrationNotification(volunteerData, recipients, 
 
 async function sendAlertEmail(subject, body, emails) {
   const mailOptions = {
-    from: 'bienestarcommunity@gmail.com',
+    from: gmailUser,
     to: Array.isArray(emails) ? emails.join(', ') : emails,
     subject,
     text: body,
@@ -1023,7 +1024,7 @@ async function sendHealthEventVolunteerCredentials({ to, language, eventNameEn, 
       buildAppDownloadSectionText(lang);
 
     await transporter.sendMail({
-      from: 'bienestarcommunity@gmail.com',
+      from: gmailUser,
       to,
       subject: t.subject(eventName),
       text,
@@ -1160,10 +1161,16 @@ function formatHealthEventDate(dateStr, language) {
     : m.locale('en').format('dddd, MMMM D, YYYY');
 }
 
-function healthAppointmentLines(appointments, language) {
+function healthServiceLabel(value, language) {
+  const key = String(value || '');
+  const spanishLabels = { vision: 'Visión', dental: 'Dental', medical: 'Atención médica' };
+  return language === 'es' && Object.hasOwn(spanishLabels, key)
+    ? spanishLabels[key] : key.charAt(0).toUpperCase() + key.slice(1);
+}
+
+function healthAppointmentLines(appointments, language, serviceLanguage = language) {
   return (appointments || []).map(a => {
-    const rawKey = String(a.service_key || '');
-    const service = rawKey ? rawKey.charAt(0).toUpperCase() + rawKey.slice(1) : '';
+    const service = healthServiceLabel(a.service_key, serviceLanguage);
     return `${service} · ${formatHealthEventDate(a.slot_date, language)} · ${a.start_time}`;
   });
 }
@@ -1182,7 +1189,7 @@ function buildHealthBeneficiaryConfirmationContent({
 
     const chosenDates = (dates || []).map(d => {
       const label = formatHealthEventDate(d.event_date || d, lang);
-      const priority = d && d.priority_service ? ` · ${d.priority_service}` : '';
+      const priority = d && d.priority_service ? ` · ${healthServiceLabel(d.priority_service, lang)}` : '';
       return `${label}${priority}`;
     });
     const dateLines = chosenDates.length
@@ -1190,7 +1197,6 @@ function buildHealthBeneficiaryConfirmationContent({
       : [ [formatHealthEventDate(eventStartDate, lang), formatHealthEventDate(eventEndDate, lang)]
           .filter((v, i, arr) => v && arr.indexOf(v) === i).join(' — ') ].filter(Boolean);
     const timeLine = startTime && endTime ? `${startTime} — ${endTime}` : (startTime || endTime || null);
-    // service_key is a machine key ('dental', 'vision'); capitalize for the registrant-facing email.
     const appointmentLines = healthAppointmentLines(appointments, lang);
 
     const detailRow = (label, valueHtml) => `
@@ -1277,7 +1283,7 @@ function buildHealthBeneficiaryConfirmationContent({
 async function sendHealthEventBeneficiaryConfirmation(params) {
   const { subject, html, text } = buildHealthBeneficiaryConfirmationContent(params);
   return transporter.sendMail({
-    from: 'bienestarcommunity@gmail.com',
+    from: gmailUser,
     to: params.to,
     messageId: params.messageId,
     subject, html, text
@@ -1497,7 +1503,7 @@ async function sendHealthEventRegistrationNotification(data, recipients) {
       const content = buildHealthRegistrationNotificationContent(data, lang);
       try {
         const info = await transporter.sendMail({
-          from: 'bienestarcommunity@gmail.com',
+          from: gmailUser,
           to: groups[lang].join(', '),
           subject: content.subject,
           text: content.text,
@@ -1542,25 +1548,37 @@ module.exports.buildVolunteerConfirmationContent = buildVolunteerConfirmationCon
 
 module.exports.sendAlertEmail = sendAlertEmail;
 
-function buildHealthEventParticipantEmailContent({ subject, message, reservations }) {
+module.exports.sendContactMessageNotification = function sendContactMessageNotification({ subject, text, html }) {
+  return transporter.sendMail({ from: gmailUser, to: 'community@bienestariswellbeing.org', subject, text, html });
+};
+
+function buildHealthEventParticipantEmailContent({ subject, message, reservations, language: campaignLanguage }) {
   const html = [`<p>${escapeHtmlValue(message).replace(/\r\n|\r|\n/g, '<br>')}</p>`];
   const text = [message];
   for (const reservation of reservations) {
     const { language, manageUrl } = reservation;
     const title = [reservation.firstname, reservation.eventName].filter(Boolean).join(' · ');
     const label = language === 'es' ? 'Gestionar mi reserva' : 'Manage my reservation';
-    const schedule = healthAppointmentLines(reservation.appointments, language);
+    const schedule = healthAppointmentLines(reservation.appointments, language, campaignLanguage || 'en');
     const lines = [title, ...schedule];
     text.push([...lines, label, manageUrl].join('\n'));
     html.push(`<p lang="${language}">${lines.map(escapeHtmlValue).join('<br>')}<br><a href="${escapeHtmlValue(manageUrl)}">${label}</a></p>`);
   }
-  return { subject, text: text.join('\n\n'), html: html.join('\n') };
+  if (!campaignLanguage) return { subject, text: text.join('\n\n'), html: html.join('\n') };
+  const spanish = campaignLanguage === 'es';
+  const title = spanish ? 'Aviso de la clínica' : 'Clinic update';
+  const footer = spanish ? 'Equipo de Bienestar Community' : 'Bienestar Community team';
+  return {
+    subject,
+    text: [title, ...text, footer].join('\n\n'),
+    html: wrapBrandedEmail({ lang: campaignLanguage, title, bodyHtml: html.join('\n'), footerHtml: footer })
+  };
 }
 
 module.exports.buildHealthEventParticipantEmailContent = buildHealthEventParticipantEmailContent;
 module.exports.sendHealthEventParticipantEmail = function sendHealthEventParticipantEmail(params) {
   return transporter.sendMail({
-    from: 'bienestarcommunity@gmail.com',
+    from: gmailUser,
     to: { address: params.to, name: '' },
     ...buildHealthEventParticipantEmailContent(params)
   });
@@ -1568,7 +1586,7 @@ module.exports.sendHealthEventParticipantEmail = function sendHealthEventPartici
 
 module.exports.sendStaffPasswordRecoveryEmail = async function sendStaffPasswordRecoveryEmail(data) {
   const { buildStaffPasswordRecoveryEmail } = require('./staffPasswordRecovery');
-  const result = await transporter.sendMail(buildStaffPasswordRecoveryEmail(data));
+  const result = await transporter.sendMail({ ...buildStaffPasswordRecoveryEmail(data), from: gmailUser });
   if (!result.accepted?.length || result.rejected?.length) {
     throw Object.assign(new Error('Recovery email rejected'), { code: 'EMAIL_REJECTED' });
   }

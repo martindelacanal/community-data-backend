@@ -8,21 +8,23 @@ const DEFAULT_HEALTH_PASSWORD = 'bienestar';
 
 async function deliverConfirmation(db, send, job) {
   const [[row]] = await db.query(
-    `SELECT r.id, r.reservation_version, r.contact_email, u.firstname, u.username, u.reset_password,
+    `SELECT r.id, r.reservation_version, r.contact_email, u.firstname, u.username, u.reset_password, lang.code AS preferred_language,
             e.name_en, e.name_es, e.start_time, e.end_time, e.enabled, e.timezone, l.organization, l.community_city, l.address,
             DATE_FORMAT(e.start_date, '%Y-%m-%d') AS start_date, DATE_FORMAT(e.end_date, '%Y-%m-%d') AS end_date
        FROM health_event_registration r JOIN user u ON u.id = r.user_id JOIN health_event e ON e.id = r.health_event_id
        JOIN location l ON l.id = e.location_id
+       LEFT JOIN language lang ON lang.id = u.language_id
       WHERE r.id = ? AND r.reservation_version = ? AND r.status = 'registered' AND r.registration_role = 'beneficiary'
         AND u.deleted = 'N' AND e.enabled = 'Y'`, [job.registration_id, job.reservation_version]);
   const to = normalizeParticipantEmail(row?.contact_email);
   if (!to) return 'skipped';
   const schedule = await readReservationSchedule(db, row.id);
+  const language = ['en', 'es'].includes(row.preferred_language) ? row.preferred_language : job.language;
   await send({
-    to, language: job.language, firstname: row.firstname, eventNameEn: row.name_en, eventNameEs: row.name_es,
+    to, language, firstname: row.firstname, eventNameEn: row.name_en, eventNameEs: row.name_es,
     locationName: [row.organization, row.community_city].filter(Boolean).join(' — '), address: row.address,
     startTime: row.start_time, endTime: row.end_time, eventStartDate: row.start_date, eventEndDate: row.end_date,
-    ...schedule, manageUrl: includesReservationLinks(row) ? buildReservationUrl(row, job.language) : null,
+    ...schedule, manageUrl: includesReservationLinks(row) ? buildReservationUrl(row, language) : null,
     messageId: '<health-event-confirmation-' + row.id + '-' + row.reservation_version + '@bienestarcommunity.org>',
     credentials: job.include_default_login && row.reset_password === 'Y' ? { username: row.username, password: DEFAULT_HEALTH_PASSWORD } : null
   });

@@ -393,6 +393,17 @@ node scripts/migrateHealthEventMedicalService.js
 log "Verificando la migracion del puesto de salida de Health Events."
 node scripts/migrateHealthEventExitStand.js
 
+log "Verificando las traducciones de correos a participantes."
+node -r dotenv/config <<'NODE'
+const { readFileSync } = require('node:fs');
+const pool = require('./api/connection/connection').promise();
+const sql = readFileSync('migrations/2026-12-09_health_event_participant_email_translations.sql', 'utf8');
+pool.query(sql).catch(error => {
+  console.error('Participant email migration failed:', error.code || error.message);
+  process.exitCode = 1;
+}).finally(() => pool.end());
+NODE
+
 log "Verificando el esquema de la clinica de prueba."
 node scripts/migrateClinicalSandbox.js --target=runtime
 

@@ -26,32 +26,38 @@ function parseSlot(input) {
   return id;
 }
 
-function parseDraft(body) {
-  const subject = typeof body.subject === 'string' ? body.subject.trim() : '';
-  const message = typeof body.message === 'string' ? body.message.trim() : '';
+function parseCopy(body) {
+  const subject = typeof body?.subject === 'string' ? body.subject.trim() : '';
+  const message = typeof body?.message === 'string' ? body.message.trim() : '';
   if (!subject || subject.length > 160 || /[\x00-\x1f\x7f\u2028\u2029]/.test(body.subject) ||
       !message || message.length > 5000 || /\0/.test(message)) {
     throw new ParticipantEmailError('INVALID_MESSAGE', 400);
   }
-  return { subject, message, slotId: parseSlot(body.slot_id) };
+  return { subject, message };
 }
 
 function parseMessage(body = {}) {
-  const draft = parseDraft(body);
+  const bilingual = body.translations !== undefined;
+  const draft = parseCopy(bilingual ? body.translations?.en : body);
+  const spanish = bilingual ? parseCopy(body.translations?.es) : null;
+  const slotId = parseSlot(body.slot_id);
   if (typeof body.request_id !== 'string' || !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(body.request_id)) {
     throw new ParticipantEmailError('INVALID_REQUEST_ID', 400);
   }
-  return { ...draft, requestId: body.request_id.toLowerCase() };
+  return { ...draft, spanish, slotId, requestId: body.request_id.toLowerCase() };
 }
 
 async function sampleDraft(db, eventId, body) {
-  const { subject, message, slotId } = parseDraft(body);
   const language = body.language ?? 'en';
   if (!['en', 'es'].includes(language)) throw new ParticipantEmailError('INVALID_LANGUAGE', 400);
+  const bilingual = body.translations !== undefined;
+  const copy = parseCopy(bilingual ? body.translations?.[language] : body);
+  const draft = bilingual ? { ...copy, language } : copy;
+  const slotId = parseSlot(body.slot_id);
   const event = await getEmailEvent(db, eventId);
   if (!includesReservationLinks(event)) {
     await checkSlot(db, eventId, slotId);
-    return { subject, message, reservations: [] };
+    return { ...draft, reservations: [] };
   }
   const params = slotId === null ? [eventId] : [eventId, slotId];
   const filter = slotId === null ? '' : 'AND id = ?';
@@ -60,7 +66,7 @@ async function sampleDraft(db, eventId, body) {
     TIME_FORMAT(start_time,'%H:%i') AS start_time FROM health_event_slot WHERE health_event_id = ? ${filter}
     ORDER BY slot_date, start_time, id LIMIT 1`, params);
   if (slotId !== null && !appointments.length) throw new ParticipantEmailError('INVALID_SLOT', 400);
-  return { subject, message, reservations: [{
+  return { ...draft, reservations: [{
     firstname: language === 'es' ? 'Participante de ejemplo' : 'Sample participant', language,
     eventName: language === 'es' ? event.name_es : event.name_en, appointments,
     manageUrl: 'https://example.invalid/reservation'
@@ -100,6 +106,15 @@ function summarizeAddresses(registrations) {
   return { addresses, counts };
 }
 
+// loadAudience orders by registration id, so a shared mailbox always uses the
+// earliest declared preference. Only fall back to the app language if no member
+// has a supported profile preference. The result is saved with the delivery.
+function recipientLanguage(registrations) {
+  const supported = code => code === 'en' || code === 'es';
+  return registrations.find(row => supported(row.preferred_language))?.preferred_language
+    || registrations.find(row => supported(row.language))?.language || 'en';
+}
+
 async function getEmailEvent(db, eventId, lock = false) {
   const [[event]] = await db.query("SELECT name_en, name_es, enabled, timezone, DATE_FORMAT(end_date,'%Y-%m-%d') AS end_date FROM health_event WHERE id = ?"
     + (lock ? ' FOR UPDATE' : ''), [eventId]);
@@ -122,8 +137,10 @@ async function loadAudience(db, eventId, slotId) {
     params.push(slotId);
   }
   const [rows] = await db.query(
-    `SELECT ${participantContactEmailSql} AS contact_email, u.email, u.firstname, u.language, r.id, r.reservation_version
+    `SELECT ${participantContactEmailSql} AS contact_email, u.email, u.firstname, u.language,
+       lang.code AS preferred_language, r.id, r.reservation_version
      FROM health_event_registration r JOIN user u ON u.id = r.user_id
+     LEFT JOIN language lang ON lang.id = u.language_id
      WHERE r.health_event_id = ? AND r.registration_role = 'beneficiary' AND r.status = 'registered'
        AND COALESCE(u.deleted, 'N') = 'N' ${scope} ORDER BY r.id`, params);
   return summarizeAddresses(rows);
@@ -153,7 +170,7 @@ function readSnapshot(value) {
 
 async function readJob(db, eventId, jobId, lock = false) {
   const filter = jobId === null ? 'ORDER BY j.id DESC LIMIT 1' : 'AND j.id = ?';
-  const [jobs] = await db.query(`SELECT j.id, j.subject, j.slot_id, j.registrations, j.recipients, j.without_email, j.duplicates,
+  const [jobs] = await db.query(`SELECT j.id, j.subject, j.subject_es, j.slot_id, j.registrations, j.recipients, j.without_email, j.duplicates,
     j.created_at, j.request_id, j.retry_generation, j.retry_key_check,
     (SELECT MAX(p.id) FROM health_event_participant_email p WHERE p.health_event_id=j.health_event_id AND p.id<j.id) AS previous_job_id,
     (SELECT MIN(n.id) FROM health_event_participant_email n WHERE n.health_event_id=j.health_event_id AND n.id>j.id) AS next_job_id,
@@ -265,35 +282,40 @@ async function retryFailed(db, eventId, jobId, generation) {
 }
 
 async function enqueue(db, eventId, userId, rawMessage) {
-  const { requestId, subject, message, slotId } = parseMessage(rawMessage);
+  const { requestId, subject, message, spanish, slotId } = parseMessage(rawMessage);
   const connection = await db.getConnection();
   try {
     await connection.beginTransaction();
     // Serialize duplicate browser submissions, including concurrent retries.
     await getEmailEvent(connection, eventId, true);
-    const [existing] = await connection.query(`SELECT id, subject, message, slot_id, created_by_user_id
+    const [existing] = await connection.query(`SELECT id, subject, message, subject_es, message_es, slot_id, created_by_user_id
       FROM health_event_participant_email WHERE health_event_id = ? AND request_id = ?`, [eventId, requestId]);
     let jobId;
     if (existing.length) {
       const original = existing[0];
-      if (original.subject !== subject || original.message !== message || original.slot_id !== slotId || original.created_by_user_id !== userId) {
+      if (original.subject !== subject || original.message !== message || original.subject_es !== (spanish?.subject ?? null)
+          || original.message_es !== (spanish?.message ?? null) || original.slot_id !== slotId || original.created_by_user_id !== userId) {
         throw new ParticipantEmailError('REQUEST_ID_CONFLICT', 409);
       }
       jobId = original.id;
     } else {
+      // Older clients may replay a campaign they created before the migration.
+      // Only a bilingual request can snapshot a new audience.
+      if (!spanish) throw new ParticipantEmailError('INVALID_MESSAGE', 400);
       await checkSlot(connection, eventId, slotId);
       const { addresses, counts } = await loadAudience(connection, eventId, slotId);
       if (!counts.recipients) throw new ParticipantEmailError('NO_RECIPIENTS', 409);
       const [created] = await connection.query(`INSERT INTO health_event_participant_email
-        (health_event_id, request_id, created_by_user_id, slot_id, subject, message, registrations, recipients, without_email, duplicates, retry_key_check)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-      [eventId, requestId, userId, slotId, subject, message, counts.registrations, counts.recipients,
+        (health_event_id, request_id, created_by_user_id, slot_id, subject, message, subject_es, message_es, registrations, recipients, without_email, duplicates, retry_key_check)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      [eventId, requestId, userId, slotId, subject, message, spanish.subject, spanish.message, counts.registrations, counts.recipients,
         counts.without_email, counts.duplicates, recipientKey(eventId, requestId)]);
       jobId = created.insertId;
       const entries = Array.from(addresses.values(), recipient => [jobId, recipient.address,
-        recipientKey(eventId, requestId, recipient.address), JSON.stringify(registrationSnapshot(recipient.registrations))]);
+        recipientKey(eventId, requestId, recipient.address), JSON.stringify(registrationSnapshot(recipient.registrations)),
+        recipientLanguage(recipient.registrations)]);
       for (let offset = 0; offset < entries.length; offset += 500) {
-        await connection.query('INSERT INTO health_event_participant_delivery (job_id,email,recipient_key,registration_snapshot) VALUES ?',
+        await connection.query('INSERT INTO health_event_participant_delivery (job_id,email,recipient_key,registration_snapshot,delivery_language) VALUES ?',
           [entries.slice(offset, offset + 500)]);
       }
     }
@@ -357,7 +379,7 @@ async function recordDelivery(db, delivery, outcome) {
 }
 
 async function sendBatch(db, send) {
-  const [jobs] = await db.query(`SELECT j.id, j.health_event_id, j.slot_id, j.subject, j.message, e.name_en, e.name_es,
+  const [jobs] = await db.query(`SELECT j.id, j.health_event_id, j.slot_id, j.subject, j.message, j.subject_es, j.message_es, e.name_en, e.name_es,
       e.enabled, e.timezone, DATE_FORMAT(e.end_date,'%Y-%m-%d') AS end_date
     FROM health_event_participant_email j JOIN health_event e ON e.id = j.health_event_id JOIN health_event_participant_delivery d ON d.job_id = j.id
     WHERE d.status = 'pending' AND (d.retry_at IS NULL OR d.retry_at <= UTC_TIMESTAMP())
@@ -365,7 +387,7 @@ async function sendBatch(db, send) {
     ORDER BY d.job_id, d.id LIMIT 1`);
   if (!jobs.length) return;
   const job = jobs[0];
-  const [deliveries] = await db.query(`SELECT id, email, attempts, registration_snapshot FROM health_event_participant_delivery WHERE job_id = ?
+  const [deliveries] = await db.query(`SELECT id, email, attempts, registration_snapshot, delivery_language FROM health_event_participant_delivery WHERE job_id = ?
     AND status = 'pending' AND (retry_at IS NULL OR retry_at <= UTC_TIMESTAMP()) ORDER BY id LIMIT 6`, [job.id]);
   const { addresses } = await loadAudience(db, job.health_event_id, job.slot_id);
   for (const delivery of deliveries) {
@@ -382,7 +404,7 @@ async function sendBatch(db, send) {
       continue;
     }
     const reservations = includeReservations ? delivery.registrations.map(r => {
-      const language = r.language === 'es' ? 'es' : 'en';
+      const language = delivery.delivery_language || (r.language === 'es' ? 'es' : 'en');
       return { firstname: r.firstname, language, eventName: language === 'es' ? job.name_es : job.name_en,
         appointments: appointments.get(r.id) || [], manageUrl: buildReservationUrl(r, language) };
     }) : [];
@@ -390,7 +412,10 @@ async function sendBatch(db, send) {
     if (!claim.affectedRows) continue;
     let outcome;
     try {
-      const receipt = await send({ to: delivery.email, subject: job.subject, message: job.message, reservations });
+      const content = delivery.delivery_language === 'es'
+        ? { subject: job.subject_es, message: job.message_es } : { subject: job.subject, message: job.message };
+      if (delivery.delivery_language) content.language = delivery.delivery_language;
+      const receipt = await send({ to: delivery.email, ...content, reservations });
       if (receipt?.accepted?.length === 1 && !receipt.rejected?.length) outcome = 'sent';
       else if (!receipt?.accepted?.length && receipt?.rejected?.length) outcome = classifyMailFailure({ ...receipt, code: 'EENVELOPE' });
       else outcome = 'uncertain';

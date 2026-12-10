@@ -22,7 +22,7 @@ const axios = require('axios');
 const logger = require('../utils/logger.js');
 const createCsvStringifier = require('csv-writer').createObjectCsvStringifier;
 const JSZip = require('jszip');
-const { sendTicketEmail } = require('../email/email');
+const { sendTicketEmail, sendContactMessageNotification } = require('../email/email');
 const { sendVolunteerConfirmation } = require('../email/email');
 const { sendVolunteerRegistrationNotification } = require('../email/email');
 const multer = require('multer');
@@ -11664,9 +11664,6 @@ router.post('/contact', async (req, res) => {
     if (result.affectedRows > 0) {
       // Send email notification to admin
       try {
-        const emailService = require('../email/email');
-        const nodemailer = require('nodemailer');
-
         // Create email content
         let emailSubject = language === 'en'
           ? `New Contact Message from ${name}`
@@ -11703,25 +11700,7 @@ ${language === 'en' ? 'Language' : 'Idioma'}: ${language}
 ${language === 'en' ? 'Date' : 'Fecha'}: ${new Date().toLocaleString()}
         `;
 
-        // Use the existing transporter from email.js
-        let transporter = nodemailer.createTransport({
-          service: 'gmail',
-          auth: {
-            user: 'bienestarcommunity@gmail.com',
-            pass: 'auag ynko amyv rsuj'
-          }
-        });
-
-        let mailOptions = {
-          from: 'bienestarcommunity@gmail.com',
-          to: 'community@bienestariswellbeing.org',
-          // to: 'martin.delacanalerbetta@gmail.com',
-          subject: emailSubject,
-          text: emailText,
-          html: emailHtml
-        };
-
-        await transporter.sendMail(mailOptions);
+        await sendContactMessageNotification({ subject: emailSubject, text: emailText, html: emailHtml });
       } catch (emailError) {
         console.error('Error sending notification email:', emailError);
         // Don't fail the request if email fails, just log it

@@ -26,7 +26,9 @@ function fixture(t) {
     CREATE TABLE health_event (id INTEGER PRIMARY KEY, name_en TEXT DEFAULT 'Clinic', name_es TEXT DEFAULT 'Clínica',
       enabled TEXT DEFAULT 'Y', timezone TEXT DEFAULT 'America/Los_Angeles', end_date TEXT DEFAULT '2099-12-06',
       registration_closes_at TEXT DEFAULT '2001-01-01');
-    CREATE TABLE user (id INTEGER PRIMARY KEY, email TEXT, deleted TEXT DEFAULT 'N', firstname TEXT, language TEXT DEFAULT 'en');
+    CREATE TABLE language (id INTEGER PRIMARY KEY, code TEXT);
+    INSERT INTO language VALUES (1,'en'),(2,'es'),(3,NULL);
+    CREATE TABLE user (id INTEGER PRIMARY KEY, email TEXT, deleted TEXT DEFAULT 'N', firstname TEXT, language TEXT DEFAULT 'en', language_id INTEGER);
     CREATE TABLE health_event_slot (id INTEGER PRIMARY KEY, health_event_id INTEGER, service_key TEXT DEFAULT 'vision',
       slot_date TEXT DEFAULT '2099-12-05', start_time TEXT DEFAULT '09:30');
     CREATE TABLE health_event_registration (id INTEGER PRIMARY KEY, health_event_id INTEGER, user_id INTEGER,
@@ -37,13 +39,13 @@ function fixture(t) {
       contact_email TEXT COLLATE NOCASE NOT NULL);
     CREATE TABLE health_event_appointment (registration_id INTEGER, slot_id INTEGER, status TEXT DEFAULT 'booked');
     CREATE TABLE health_event_participant_email (id INTEGER PRIMARY KEY, health_event_id INTEGER, request_id TEXT,
-      created_by_user_id INTEGER, slot_id INTEGER, subject TEXT, message TEXT, registrations INTEGER,
+      created_by_user_id INTEGER, slot_id INTEGER, subject TEXT, message TEXT, subject_es TEXT, message_es TEXT, registrations INTEGER,
       recipients INTEGER, without_email INTEGER, duplicates INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
       retry_generation INTEGER DEFAULT 0, retry_key_check TEXT,
       UNIQUE(health_event_id, request_id));
     CREATE TABLE health_event_participant_delivery (id INTEGER PRIMARY KEY, job_id INTEGER, email TEXT,
       status TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0, retry_at INTEGER,
-      recipient_rejected INTEGER DEFAULT 0, recipient_key TEXT, retry_recipient_key TEXT, registration_snapshot TEXT,
+      recipient_rejected INTEGER DEFAULT 0, recipient_key TEXT, retry_recipient_key TEXT, registration_snapshot TEXT, delivery_language TEXT,
       UNIQUE(job_id, email));
     CREATE TABLE health_event_participant_mail_sender (id INTEGER PRIMARY KEY, paused_until INTEGER);
     INSERT INTO health_event_participant_mail_sender (id) VALUES (1);
@@ -149,21 +151,130 @@ test('only accepts a single mailbox and validates a plain-text subject and body'
   }
 });
 
+const bilingualDraft = {
+  request_id: draft.request_id,
+  translations: {
+    en: { subject: 'Clinic reminder', message: 'Please use the east entrance.' },
+    es: { subject: 'Recordatorio de la clínica', message: 'Usa la entrada este.' }
+  }
+};
+
+test('an outdated client cannot create a single-language campaign or consume the request ID', async t => {
+  const { db, sql } = fixture(t);
+  await assert.rejects(enqueue(db, 1, 42, draft), { code: 'INVALID_MESSAGE', status: 400 });
+  assert.equal(await getJob(db, 1), null);
+  assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM health_event_participant_delivery').get().n, 0);
+  const job = await enqueue(db, 1, 42, bilingualDraft);
+  assert.equal(job.pending, 2);
+});
+
+test('bilingual preview and test render the selected draft even while the other translation is incomplete', async t => {
+  const { db } = fixture(t);
+  const render = require('../email/email').buildHealthEventParticipantEmailContent;
+  for (const language of ['en', 'es']) {
+    const copy = bilingualDraft.translations[language];
+    const body = { translations: { [language]: copy }, language, to: 'editor@example.test' };
+    const preview = render(await sampleDraft(db, 1, body));
+    assert.equal(preview.subject, copy.subject);
+    assert.ok(preview.text.includes(copy.message));
+    assert.ok(preview.html.includes(`<html lang="${language}">`));
+    const headers = language === 'es' ? ['Aviso de la clínica', 'Equipo de Bienestar Community', 'Visión', 'Gestionar mi reserva']
+      : ['Clinic update', 'Bienestar Community team', 'Vision', 'Manage my reservation'];
+    for (const label of headers) {
+      assert.ok(preview.html.includes(label));
+      assert.ok(preview.text.includes(label));
+    }
+    await sendTest(db, 1, body, async mail => {
+      assert.equal(mail.subject, (language === 'es' ? '[Prueba] ' : '[Test] ') + copy.subject);
+      assert.equal(render(mail).html, preview.html);
+      return { accepted: [mail.to] };
+    });
+    await assert.rejects(enqueue(db, 1, 42, { ...body, request_id: draft.request_id }), { code: 'INVALID_MESSAGE' });
+    await assert.rejects(sampleDraft(db, 1, { ...body, language: language === 'es' ? 'en' : 'es' }), { code: 'INVALID_MESSAGE' });
+  }
+  assert.equal(await getJob(db, 1), null);
+});
+
+test('one bilingual campaign pins a language per normalized mailbox and compares both translations on replay', async t => {
+  const { db, sql } = fixture(t);
+  sql.exec(`
+    UPDATE user SET language_id=1,language='es' WHERE id=1;
+    UPDATE user SET language_id=2,language='en' WHERE id IN (2,4);
+  `);
+  const job = await enqueue(db, 1, 42, bilingualDraft);
+  assert.deepEqual([job.subject, job.subject_es, job.recipients], [
+    bilingualDraft.translations.en.subject, bilingualDraft.translations.es.subject, 2
+  ]);
+  const otherCopy = { ...bilingualDraft.translations.es, message: 'Actualización' };
+  await assert.rejects(enqueue(db, 1, 42, { ...bilingualDraft, translations: { ...bilingualDraft.translations, es: otherCopy } }),
+    { code: 'REQUEST_ID_CONFLICT' });
+  const otherSubject = { ...bilingualDraft.translations.en, subject: 'Different notice' };
+  await assert.rejects(enqueue(db, 1, 42, { ...bilingualDraft, translations: { ...bilingualDraft.translations, en: otherSubject } }),
+    { code: 'REQUEST_ID_CONFLICT' });
+  await assert.rejects(enqueue(db, 1, 42, draft), { code: 'REQUEST_ID_CONFLICT' });
+  assert.equal((await enqueue(db, 1, 42, bilingualDraft)).id, job.id);
+  // A language edit after enqueue does not mutate campaign content or queued delivery choices.
+  sql.exec('UPDATE user SET language_id=2 WHERE id=1');
+  const delivered = [];
+  await processQueue(db, async mail => {
+    const key = mail.to.toLowerCase();
+    delivered.push([key, mail.language, mail.subject, mail.message]);
+    for (const reservation of mail.reservations) {
+      assert.equal(reservation.language, mail.language);
+      assert.equal(new URL(reservation.manageUrl).searchParams.get('lang'), mail.language);
+      assert.equal(reservation.eventName, mail.language === 'es' ? 'Clínica' : 'Clinic');
+    }
+    if (key === 'family@example.test') {
+      assert.equal(mail.reservations.length, 2);
+      rejectMailbox();
+    }
+    return { accepted: [mail.to] };
+  });
+  assert.deepEqual(delivered, [
+    ['family@example.test', 'en', bilingualDraft.translations.en.subject, bilingualDraft.translations.en.message],
+    ['unbooked@example.test', 'es', bilingualDraft.translations.es.subject, bilingualDraft.translations.es.message]
+  ]);
+  await retryFailed(db, 1, job.id, 0);
+  await processQueue(db, async mail => {
+    assert.deepEqual([mail.to.toLowerCase(), mail.language, mail.message],
+      ['family@example.test', 'en', bilingualDraft.translations.en.message]);
+    return { accepted: [mail.to] };
+  });
+  assert.equal((await getJob(db, 1, job.id)).sent, 2);
+  await processQueue(db, async () => assert.fail('A completed campaign cannot send again'));
+});
+
+test('language selection prefers any supported profile preference, then earliest supported app language, then English', async t => {
+  const { db, sql } = fixture(t);
+  const saved = id => sql.prepare('SELECT delivery_language AS lang FROM health_event_participant_delivery WHERE job_id=? ORDER BY id')
+    .all(id).map(row => row.lang);
+  sql.exec(`
+    UPDATE user SET language_id=3, language='es' WHERE id=1;
+    UPDATE user SET language_id=1, language='es' WHERE id=2;
+    UPDATE user SET language=NULL, language_id=3 WHERE id=4;
+  `);
+  const first = await enqueue(db, 1, 42, bilingualDraft);
+  assert.deepEqual(saved(first.id), ['en', 'en']);
+  sql.exec("UPDATE user SET language_id=NULL, language='en' WHERE id=2");
+  const second = await enqueue(db, 1, 42, { ...bilingualDraft, request_id: '7f229d9c-5f58-4332-9ab6-206b86fc128f' });
+  assert.deepEqual(saved(second.id), ['es', 'en']);
+});
+
 test('audience counts by clinic and booked slot, retaining only eligible, unique addresses', async t => {
   const { db } = fixture(t);
   assert.deepEqual(await previewAudience(db, 1), { registrations: 5, recipients: 2, without_email: 2, duplicates: 1, includes_reservation_links: true });
   assert.deepEqual(await previewAudience(db, 1, '11'), { registrations: 3, recipients: 1, without_email: 1, duplicates: 1, includes_reservation_links: true });
   await assert.rejects(previewAudience(db, 1, 22), { code: 'INVALID_SLOT' });
   await assert.rejects(previewAudience(db, 3), { code: 'NOT_FOUND' });
-  await assert.rejects(enqueue(db, 1, 42, {...draft, slot_id:12}), { code:'NO_RECIPIENTS' });
+  await assert.rejects(enqueue(db, 1, 42, {...bilingualDraft, slot_id:12}), { code:'NO_RECIPIENTS' });
   assert.equal(await getJob(db, 1), null);
 });
 
 test('mailing history links stay within the clinic even when other clinics send in between', async t => {
   const { db } = fixture(t);
-  const first = await enqueue(db, 1, 42, draft);
-  const elsewhere = await enqueue(db, 2, 42, draft);
-  const last = await enqueue(db, 1, 42, { ...draft, request_id: '7f229d9c-5f58-4332-9ab6-206b86fc128f' });
+  const first = await enqueue(db, 1, 42, bilingualDraft);
+  const elsewhere = await enqueue(db, 2, 42, bilingualDraft);
+  const last = await enqueue(db, 1, 42, { ...bilingualDraft, request_id: '7f229d9c-5f58-4332-9ab6-206b86fc128f' });
   const older = await getJob(db, 1, first.id);
   assert.ok(older.created_at);
   assert.deepEqual([older.previous_job_id, older.next_job_id], [null, last.id]);
@@ -186,7 +297,7 @@ test('a reviewed legacy contact authorizes only its exact address and reservatio
   assert.equal((await previewAudience(db, 1)).recipients, 2);
   sql.exec("UPDATE health_event_registration_contact_review SET contact_email='staff@example.test'");
   assert.equal((await previewAudience(db, 1)).recipients, 3);
-  await enqueue(db, 1, 42, draft);
+  await enqueue(db, 1, 42, bilingualDraft);
   const received = [];
   await processQueue(db, async mail => {
     if (mail.to === 'staff@example.test') {
@@ -210,8 +321,10 @@ test('a mailing to a previous clinic keeps the invitation and omits the old rese
   const { db, sql } = fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-07T07:59:59Z') });
   sql.exec("UPDATE health_event SET end_date='2026-12-06' WHERE id=1");
-  const invitation = { ...draft, subject: 'San Jacinto', message: 'Join our next clinic! https://bienestarcommunity.org/san-jacinto',
-    slot_id: 11, language: 'es' };
+  const invitation = { ...bilingualDraft, slot_id: 11, language: 'es', translations: {
+    en: { subject: 'San Jacinto', message: 'Join our next clinic! https://bienestarcommunity.org/san-jacinto' },
+    es: { subject: 'San Jacinto', message: '¡Ven a nuestra próxima clínica! https://bienestarcommunity.org/san-jacinto' }
+  } };
   const { buildHealthEventParticipantEmailContent: render } = require('../email/email');
   // Although registration closed earlier, a reservation still exists through the clinic's last local day.
   assert.equal((await previewAudience(db, 1, 11)).includes_reservation_links, true);
@@ -220,8 +333,10 @@ test('a mailing to a previous clinic keeps the invitation and omits the old rese
   t.mock.timers.tick(1000); // Midnight in Los Angeles.
   assert.deepEqual(await previewAudience(db, 1, 11), { registrations: 3, recipients: 1, without_email: 1,
     duplicates: 1, includes_reservation_links: false });
-  const expected = { subject: invitation.subject, html: '<p>' + invitation.message + '</p>', text: invitation.message };
-  assert.deepEqual(render(await sampleDraft(db, 1, invitation)), expected);
+  const expected = render(await sampleDraft(db, 1, invitation));
+  assert.equal(expected.subject, invitation.translations.es.subject);
+  assert.ok(expected.text.includes(invitation.translations.es.message));
+  assert.doesNotMatch(expected.text + expected.html, /example\.invalid|Gestionar mi reserva/);
   await assert.rejects(sampleDraft(db, 1, { ...invitation, slot_id: 22 }), { code: 'INVALID_SLOT' });
   const sent = [];
   const smtp = async mail => { sent.push([mail.to, render(mail)]); return { accepted: [mail.to], rejected: [] }; };
@@ -238,11 +353,11 @@ test('a mailing to a previous clinic keeps the invitation and omits the old rese
 
 test('transaction snapshots the audience once across retries and sends privately to still-registered contacts', async t => {
   const { db, sql } = fixture(t);
-  const first = await enqueue(db, 1, 42, draft);
+  const first = await enqueue(db, 1, 42, bilingualDraft);
   assert.equal(first.status, 'pending');
   assert.equal(first.pending, 2);
-  assert.equal((await enqueue(db, 1, 42, draft)).id, first.id);
-  await assert.rejects(enqueue(db, 1, 42, {...draft, subject:'different'}), { code:'REQUEST_ID_CONFLICT' });
+  assert.equal((await enqueue(db, 1, 42, bilingualDraft)).id, first.id);
+  await assert.rejects(enqueue(db, 1, 42, {...bilingualDraft, slot_id:11}), { code:'REQUEST_ID_CONFLICT' });
   await assert.rejects(getJob(db, 2, first.id), { code:'NOT_FOUND' });
   sql.exec("UPDATE health_event_registration SET status='cancelled' WHERE id=4");
   const calls = [];
@@ -254,20 +369,20 @@ test('transaction snapshots the audience once across retries and sends privately
   assert.equal(latest.skipped, 1);
   assert.equal(calls.length, 1);
   const [{ reservations, ...mail }] = calls;
-  assert.deepEqual(mail, { to:'Family@example.test', subject:draft.subject, message:draft.message });
+  assert.deepEqual(mail, { to:'Family@example.test', ...bilingualDraft.translations.es, language:'es' });
   assert.deepEqual(reservations.map(r => [r.firstname,r.language,r.eventName,r.appointments[0].start_time]),
-    [['Rosa','es','Clínica','09:30'],['Alex','en','Clinic','09:30']]);
+    [['Rosa','es','Clínica','09:30'],['Alex','es','Clínica','09:30']]);
   assert.deepEqual(reservations.map(r => readReservationToken(new URL(r.manageUrl).hash.slice(1))),
     [{id:1, version:1}, {id:2, version:1}]);
   assert.equal(sql.prepare('SELECT COUNT(email) AS n FROM health_event_participant_delivery').get().n, 0);
-  assert.equal((await enqueue(db, 1, 42, draft)).id, first.id);
+  assert.equal((await enqueue(db, 1, 42, bilingualDraft)).id, first.id);
   await processQueue(db, smtp);
   assert.equal(calls.length, 1);
 });
 
 test('distinguishes SMTP rejection and interrupted delivery and never repeats ambiguous sends', async t => {
   const { db, sql } = fixture(t);
-  const first = await enqueue(db, 1, 42, draft);
+  const first = await enqueue(db, 1, 42, bilingualDraft);
   sql.exec("UPDATE health_event_participant_delivery SET status='sending' WHERE id=1");
   let attempted = 0;
   const reject = async () => { attempted++; throw Object.assign(new Error('rejected'), { responseCode: 550 }); };
@@ -285,8 +400,8 @@ test('distinguishes SMTP rejection and interrupted delivery and never repeats am
 test('sender quota pauses all campaigns durably before touching another address and resumes after the cooldown', async t => {
   const { db, sql } = fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-20T18:00:00Z') });
-  const first = await enqueue(db, 1, 42, draft);
-  await enqueue(db, 2, 42, draft);
+  const first = await enqueue(db, 1, 42, bilingualDraft);
+  await enqueue(db, 2, 42, bilingualDraft);
   const calls = [];
   const smtp = async mail => {
     calls.push(mail.to);
@@ -320,7 +435,7 @@ test('sender quota pauses all campaigns durably before touching another address 
 test('one temporary mailbox rejection does not block other recipients and is retried only a bounded number of times', async t => {
   const { db, sql } = fixture(t);
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-20T18:00:00Z') });
-  await enqueue(db, 1, 42, draft);
+  await enqueue(db, 1, 42, bilingualDraft);
   const calls = [];
   const smtp = async mail => {
     calls.push(mail.to);
@@ -347,8 +462,8 @@ test('one temporary mailbox rejection does not block other recipients and is ret
 
 test('a confirmed invalid recipient, an old failure without a reason, and a lost SMTP response stay distinct', async t => {
   const { db, sql } = fixture(t);
-  await enqueue(db, 1, 42, draft);
-  const job = await enqueue(db, 2, 42, draft);
+  await enqueue(db, 1, 42, bilingualDraft);
+  const job = await enqueue(db, 2, 42, bilingualDraft);
   sql.prepare("UPDATE health_event_participant_delivery SET status='failed', email=NULL WHERE job_id=?").run(job.id);
   let attempts = 0;
   const smtp = async () => {
@@ -382,7 +497,7 @@ test('manual retry requeues only confirmed failures, once per requested generati
     UPDATE user SET email='full@example.test' WHERE id=5;
   `);
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-20T18:00:00Z') });
-  const original = await enqueue(db, 1, 42, draft);
+  const original = await enqueue(db, 1, 42, bilingualDraft);
   sql.exec("UPDATE health_event_registration SET status='cancelled' WHERE id=7");
   const recipients = [];
   await processQueue(db, async mail => {
@@ -421,7 +536,7 @@ test('manual retry requeues only confirmed failures, once per requested generati
   await retryFailed(db, 1, original.id, 1);
   await processQueue(db, async mail => {
     attempts.push(mail.to);
-    assert.deepEqual([mail.subject, mail.message], [draft.subject, draft.message]);
+    assert.deepEqual([mail.subject, mail.message], [bilingualDraft.translations.es.subject, bilingualDraft.translations.es.message]);
     return { accepted: [mail.to] };
   });
   const final = await getJob(db, 1);
@@ -435,7 +550,7 @@ test('manual retry requeues only confirmed failures, once per requested generati
 
 test('a retry which fails partway leaves all recipients and the generation ready for one later request', async t => {
   const { db, sql } = fixture(t);
-  const original = await enqueue(db, 1, 42, draft);
+  const original = await enqueue(db, 1, 42, bilingualDraft);
   await processQueue(db, rejectMailbox);
   sql.exec(`CREATE TRIGGER reject_second_update BEFORE UPDATE ON health_event_participant_delivery
     WHEN NEW.status='pending' AND NEW.email='unbooked@example.test'
@@ -450,7 +565,7 @@ test('a retry which fails partway leaves all recipients and the generation ready
 
 test('a corrected address gets the original message and links only for the original, still-booked slot registrations', async t => {
   const { db, sql } = fixture(t);
-  const original = await enqueue(db, 1, 42, { ...draft, slot_id: 11 });
+  const original = await enqueue(db, 1, 42, { ...bilingualDraft, slot_id: 11 });
   await processQueue(db, rejectMailbox);
   sql.exec(`
     UPDATE health_event_registration SET contact_email='corrected@example.test' WHERE id=1;
@@ -468,13 +583,13 @@ test('a corrected address gets the original message and links only for the origi
       links: mail.reservations.map(r => readReservationToken(new URL(r.manageUrl).hash.slice(1))) });
     return { accepted: [mail.to] };
   });
-  assert.deepEqual(received, [{ to: 'corrected@example.test', subject: draft.subject, message: draft.message,
+  assert.deepEqual(received, [{ to: 'corrected@example.test', ...bilingualDraft.translations.es,
     links: [{ id: 1, version: 1 }] }]);
 });
 
 test('a retry queued before cancellation cannot send to a new reservation using the same address', async t => {
   const { db, sql } = fixture(t);
-  const original = await enqueue(db, 1, 42, { ...draft, slot_id: 11 });
+  const original = await enqueue(db, 1, 42, { ...bilingualDraft, slot_id: 11 });
   await processQueue(db, rejectMailbox);
   await retryFailed(db, 1, original.id, 0);
   sql.exec(`
@@ -490,7 +605,7 @@ test('a retry queued before cancellation cannot send to a new reservation using 
 
 test('manual retry excludes ambiguous corrections, other original recipients, and unidentifiable historical failures', async t => {
   const { db, sql } = fixture(t);
-  const original = await enqueue(db, 1, 42, draft);
+  const original = await enqueue(db, 1, 42, bilingualDraft);
   await processQueue(db, async mail => {
     if (mail.to === 'Family@example.test') rejectMailbox();
     return { accepted: [mail.to] };
@@ -517,7 +632,7 @@ test('manual retry excludes ambiguous corrections, other original recipients, an
 
 test('independent failures cannot converge on one new mailbox or reuse a mailbox reached by an earlier retry', async t => {
   const { db, sql } = fixture(t);
-  const original = await enqueue(db, 1, 42, draft);
+  const original = await enqueue(db, 1, 42, bilingualDraft);
   await processQueue(db, rejectMailbox);
   sql.exec("UPDATE health_event_registration SET contact_email='new@example.test' WHERE id IN (1,2,4)");
   assert.equal((await getJob(db, 1, original.id)).retryable_failed, 0);
@@ -537,10 +652,15 @@ test('a queued mailing from before the upgrade finishes normally without guessin
   sql.exec(`
     INSERT INTO health_event_participant_email
       (id,health_event_id,request_id,created_by_user_id,subject,message,registrations,recipients,without_email,duplicates)
-      VALUES (71,1,'historical',42,'Existing notice','Previously queued',3,2,0,1);
+      VALUES (71,1,'31958820-4bfb-4dc2-8f84-767237ff1019',42,'Existing notice','Previously queued',3,2,0,1);
     INSERT INTO health_event_participant_delivery(job_id,email)
       VALUES (71,'Family@example.test'),(71,'unbooked@example.test');
   `);
+  const legacyRequest = { ...draft, subject: 'Existing notice', message: 'Previously queued' };
+  const replay = await enqueue(db, 1, 42, legacyRequest);
+  assert.deepEqual([replay.id, replay.subject, replay.subject_es, replay.pending], [71, 'Existing notice', null, 2]);
+  await assert.rejects(enqueue(db, 1, 42, { ...legacyRequest, message: 'Changed' }), { code: 'REQUEST_ID_CONFLICT' });
+  await assert.rejects(enqueue(db, 1, 41, legacyRequest), { code: 'REQUEST_ID_CONFLICT' });
   const received = [];
   await processQueue(db, async mail => {
     received.push([mail.subject, mail.to]);
@@ -550,6 +670,8 @@ test('a queued mailing from before the upgrade finishes normally without guessin
   assert.deepEqual(received, [['Existing notice', 'Family@example.test'], ['Existing notice', 'unbooked@example.test']]);
   const final = await getJob(db, 1, 71);
   assert.deepEqual([final.sent, final.failed, final.retryable_failed], [1, 1, 0]);
+  assert.equal((await enqueue(db, 1, 42, legacyRequest)).pending, 0);
+  await processQueue(db, async () => assert.fail('Replaying the original request must not resend the campaign'));
   await assert.rejects(retryFailed(db, 1, 71, 0), { code: 'NO_RETRYABLE_FAILURES' });
 });
 

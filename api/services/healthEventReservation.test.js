@@ -153,7 +153,7 @@ test('medical bookings show the selected service in the private reservation and 
     const { html, text } = buildHealthBeneficiaryConfirmationContent({ language, appointments });
     assert.ok(!html.includes(label));
     assert.ok(!text.includes(label));
-    assert.match(text, /Medical/);
+    assert.match(text, language === 'es' ? /Atención médica/ : /Medical/);
     assert.doesNotMatch(text, /flu_shot/);
   }
 });
@@ -217,12 +217,13 @@ test('queue sends individualized bilingual details, retries temporary failures a
   let canClaim = true;
   let active = true;
   let endDate = '2099-12-06';
+  let preferredLanguage = null;
   let finalState;
   const db = { async query(sql, args) {
     if (sql.startsWith('SELECT registration_id')) return [[job]];
     if (sql.includes('SET claim_id = ?')) return [{ affectedRows: canClaim ? 1 : 0 }];
     if (sql.includes('FROM health_event_registration r JOIN user')) return [active ? [{
-      id: 7, reservation_version: 1, contact_email: 'self@example.org', name_es: 'Clínica',
+      id: 7, reservation_version: 1, contact_email: 'self@example.org', name_es: 'Clínica', preferred_language: preferredLanguage,
       enabled: 'Y', timezone: 'America/Los_Angeles', end_date: endDate
     }] : []];
     if (sql.includes('FROM health_event_appointment') || sql.includes('FROM health_event_registration_date')) return [[]];
@@ -237,6 +238,11 @@ test('queue sends individualized bilingual details, retries temporary failures a
     assert.match(mail.manageUrl, /lang=es#7\.1\./);
   }, logger);
   assert.equal(finalState, 'sent');
+  preferredLanguage = 'en';
+  let confirmation;
+  await processDueConfirmations(db, async mail => { confirmation = mail; }, logger);
+  assert.equal(confirmation.language, 'en');
+  assert.match(confirmation.manageUrl, /lang=en#7\.1\./);
   await processDueConfirmations(db, async () => { throw new Error('transient'); }, logger);
   assert.equal(finalState, 'queued');
   // A retry after the clinic's last day still confirms the registration without a management link.
