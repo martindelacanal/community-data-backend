@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { returnEligibility, targetProblem } = require('./healthEventAppointmentReturn');
+const { returnEligibility, targetProblem, adminReturnOptions } = require('./healthEventAppointmentReturn');
 
 const saturday = '2026-12-05';
 const sunday = '2026-12-06';
@@ -43,4 +43,33 @@ test('closed outcomes block only the relevant service within the original and re
   assert.equal(check(visit(sunday, 'primary care', null)), 'ineligible');
   assert.equal(returnEligibility({ ...original, status: 'cancelled' }, event, sunday, []), 'ineligible');
   assert.equal(returnEligibility({ ...original, status: 'rescheduled' }, event, sunday, []), 'ineligible');
+});
+
+test('same-day desk changes use only available sessions and respect pending care after check-in', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-06T17:15:00Z') });
+  const appointment = { ...original, id: 8, slot_date: sunday };
+  const visit = outcomes => ({ day: sunday, labels: new Set(['primary care']), outcomes: new Set(outcomes) });
+  const eligible = (...visits) => returnEligibility(appointment, event, sunday, visits, true);
+  assert.equal(returnEligibility(appointment, event, sunday, [], false), 'ineligible');
+  assert.equal(eligible(), 'eligible');
+  assert.equal(eligible(visit([])), 'ineligible');
+  assert.equal(eligible(visit(['completed'])), 'ineligible');
+  assert.equal(eligible(visit(['left before service'])), 'eligible');
+  const arrival = new Date('2026-12-06T17:05:00Z');
+  const previousDay = new Date('2026-12-06T02:00:00Z');
+  const check = (slot, at = arrival) => targetProblem('reschedule_return', appointment, slot, [], event, sunday + ' 09:15:00', at);
+  assert.equal(check(target, previousDay), 'SLOT_NOT_FOUND');
+  assert.equal(check(target), null);
+  assert.equal(check({ ...target, end_time: '09:15:00' }), 'SLOT_NOT_FOUND');
+  assert.equal(check({ ...target, id: appointment.slot_id }), 'APPOINTMENT_CHANGED');
+  assert.equal(check({ ...target, booked: 2 }), 'SLOT_FULL');
+  const db = { query: async sql => [sql.includes('FROM health_event_scan') ? [] :
+    [target, { ...target, id: 56, booked: 2 }, { ...target, id: 57, end_time: '09:00' }]] };
+  const registration = { ...event, id: 1, health_event_id: 2, timezone: 'America/Los_Angeles' };
+  const result = await adminReturnOptions(db, registration, [appointment], arrival);
+  const priorArrival = await adminReturnOptions(db, registration, [appointment], previousDay);
+  assert.deepEqual(priorArrival.byAppointment.get(8).return_slot_ids, []);
+  assert.deepEqual(result.byAppointment.get(8), { can_reschedule_return: true, return_requires_confirmation: false,
+    return_same_day: true, return_slot_ids: [55] });
+  assert.equal((await adminReturnOptions(db, registration, [appointment], false)).byAppointment.size, 0);
 });

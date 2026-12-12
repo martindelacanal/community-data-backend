@@ -16,7 +16,7 @@ test('volunteers apply for another clinic with their own login and staff review 
       household_size, language, legal_consent_accepted, legal_consent_accepted_at, legal_consent_version, reset_password);
     CREATE TABLE role(id INTEGER PRIMARY KEY, name TEXT);
     CREATE TABLE health_event(id INTEGER PRIMARY KEY, enabled TEXT DEFAULT 'Y', timezone TEXT DEFAULT 'America/Los_Angeles',
-      end_date TEXT DEFAULT '2099-01-01', registration_opens_at TEXT, registration_closes_at TEXT,
+      start_date TEXT DEFAULT '2099-01-01', end_date TEXT DEFAULT '2099-01-01', registration_opens_at TEXT, registration_closes_at TEXT,
       beneficiary_registration_paused TEXT DEFAULT 'N');
     INSERT INTO health_event(id) VALUES (1),(2),(3),(4),(5),(6);
     UPDATE health_event SET registration_closes_at = '2000-01-01 00:00:00' WHERE id IN (5,6);

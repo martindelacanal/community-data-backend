@@ -1,19 +1,19 @@
 'use strict';
 
 /** Current wall-clock in the event timezone as 'YYYY-MM-DD HH:mm:ss' (lexicographically comparable). */
-function nowInTimezone(timeZone) {
+function nowInTimezone(timeZone, at = new Date()) {
   try {
     const parts = new Intl.DateTimeFormat('en-CA', {
       timeZone: timeZone || 'America/Los_Angeles',
       year: 'numeric', month: '2-digit', day: '2-digit',
       hour: '2-digit', minute: '2-digit', second: '2-digit',
       hour12: false
-    }).formatToParts(new Date());
+    }).formatToParts(at);
     const get = (type) => (parts.find(p => p.type === type) || {}).value || '00';
     const hour = get('hour') === '24' ? '00' : get('hour');
     return `${get('year')}-${get('month')}-${get('day')} ${hour}:${get('minute')}:${get('second')}`;
   } catch (error) {
-    return new Date().toISOString().slice(0, 19).replace('T', ' ');
+    return at.toISOString().slice(0, 19).replace('T', ' ');
   }
 }
 

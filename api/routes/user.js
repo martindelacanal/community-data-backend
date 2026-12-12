@@ -60,11 +60,7 @@ const {
   hydrateParticipantEngagement,
   normalizeEngagementFilters
 } = require('../services/participantEngagement');
-const {
-  FOOD_DELIVERY_TIME_ZONE,
-  getLatestSameDayDelivery,
-  getSameDayApprovedDeliveries
-} = require('../services/sameDayDelivery');
+const { previewFoodPickup, approveFoodPickup } = require('../services/foodPickup');
 const {
   normalizePositiveInteger: normalizeDeliveryIdentifier,
   resolveDeliveryClientContext
@@ -4164,172 +4160,16 @@ router.post('/upload/beneficiaryPIN/:locationId/:clientId', verifyToken, async (
       approved: 'N'
     };
 
-    // Resolución + validación en una sola llamada: antes el cliente hacía un
-    // segundo request a /upload/beneficiaryQR con approved = 'N'. Clientes
-    // viejos siguen funcionando: reciben el mismo objeto ticket (con campos
-    // extra que ignoran) y su segunda llamada cae en la rama "ya reclamado".
-    const result = await processDeliveryTicket({
-      deliveringUserId: cabecera.id,
-      receivingUserId: ticket.id,
-      approved: 'N',
-      locationId: deliveryContext.locationId,
-      clientId: deliveryContext.clientId
-    });
-
-    if (result.status !== 200) {
-      return res.status(200).json({ error: 'pin_error' });
-    }
-    if (result.body && result.body.error) {
-      return res.status(200).json(result.body);
-    }
-
-    return res.status(200).json({ ...ticket, ...result.body });
+    const preview = await previewFoodPickup(mysqlConnection, {
+      receivingUserId: ticket.id, locationId: deliveryContext.locationId
+    }, countPendingOnboardQuestions);
+    return res.status(200).json(preview.error ? preview : { ...ticket, ...preview });
   } catch (error) {
     console.log(error);
     logger.error(error);
     return res.status(500).json('Internal server error');
   }
 });
-
-/**
- * Núcleo del check-in de comida (flujos QR y PIN) contra delivery_beneficiary.
- * Devuelve { status, body } para que /upload/beneficiaryQR y
- * /upload/beneficiaryPIN compartan una sola implementación.
- * En pasadas de validación (approved !== 'Y') el body incluye
- * pending_questions + beneficiary para que la app del delivery pueda avisar
- * antes de aprobar (no bloquea: la decisión queda en el voluntario).
- */
-async function processDeliveryTicket({ deliveringUserId, receivingUserId, approved, locationId, clientId }) {
-  if (!receivingUserId) {
-    return { status: 200, body: { error: 'receiving_user_null' } };
-  }
-
-  locationId = normalizeDeliveryIdentifier(locationId);
-  clientId = normalizeDeliveryIdentifier(clientId);
-  if (!locationId) {
-    return { status: 400, body: { error: 'location_required' } };
-  }
-  if (!clientId) {
-    return { status: 400, body: { error: 'client_required' } };
-  }
-
-  const [beneficiaryRows] = await mysqlConnection.promise().query(
-    `select id, firstname, lastname
-       from user
-      where id = ?
-        and role_id = 5
-        and enabled = 'Y'
-        and deleted = 'N'`,
-    [receivingUserId]
-  );
-  if (beneficiaryRows.length === 0) {
-    return { status: 200, body: { error: 'receiving_user_null' } };
-  }
-
-  // Aviso no bloqueante: preguntas del onboarding sin responder en esta location.
-  let pending_questions = 0;
-  const beneficiary = approved !== 'Y' ? beneficiaryRows[0] : null;
-  if (approved !== 'Y') {
-    pending_questions = await countPendingOnboardQuestions(receivingUserId, locationId);
-  }
-
-  const connection = await mysqlConnection.promise().getConnection();
-  try {
-    await connection.beginTransaction();
-
-    // Actualizar location/client del beneficiary y conservar la primera location
-    // para usuarios creados hoy que todavía no recibieron una entrega aprobada.
-    const [check_user_conditions] = await connection.query(
-      `SELECT
-          DATE(CONVERT_TZ(creation_date, '+00:00', 'America/Los_Angeles')) = DATE(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', 'America/Los_Angeles')) as registered_today,
-          (SELECT COUNT(*) FROM delivery_beneficiary WHERE receiving_user_id = ? AND approved = 'Y') as has_approved_delivery
-        FROM user WHERE id = ?`,
-      [receivingUserId, receivingUserId]
-    );
-
-    let update_query = 'update user set location_id = ?, client_id = ?';
-    const update_params = [locationId, clientId];
-    if (check_user_conditions.length > 0 &&
-      check_user_conditions[0].registered_today === 1 &&
-      check_user_conditions[0].has_approved_delivery === 0) {
-      update_query += ', first_location_id = ?';
-      update_params.push(locationId);
-    }
-    update_query += ' where id = ?';
-    update_params.push(receivingUserId);
-    await connection.query(update_query, update_params);
-
-    // Quitar únicamente asociaciones temporales de hoy y marcar/crear de forma
-    // atómica la asociación correcta. El upsert evita colisiones por reintentos.
-    // "Hoy" es el día de California, no el del servidor: con curdate() (UTC) una
-    // asociación temporal creada por la mañana ya no se limpiaba si el escaneo
-    // ocurría después de las 5 PM del Pacífico. creation_date se escribe en la zona
-    // de la sesión, así que se convierte desde @@session.time_zone (mismo criterio
-    // que services/sameDayDelivery.js).
-    await connection.query(
-      `delete from client_user
-        where user_id = ?
-          and client_id <> ?
-          and date(CONVERT_TZ(creation_date, @@session.time_zone, ?))
-              = date(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', ?))
-          and checked = 'N'`,
-      [receivingUserId, clientId, FOOD_DELIVERY_TIME_ZONE, FOOD_DELIVERY_TIME_ZONE]
-    );
-    await connection.query(
-      `insert into client_user(user_id, client_id, checked)
-       values(?, ?, 'Y')
-       on duplicate key update checked = 'Y'`,
-      [receivingUserId, clientId]
-    );
-
-    const rows = await getLatestSameDayDelivery(connection, {
-      locationId,
-      receivingUserId
-    });
-    let result;
-
-    if (rows.length > 0 && rows[0].delivering_user_id === null) {
-      const [updatedDelivery] = await connection.query(
-        'update delivery_beneficiary set client_id = ?, delivering_user_id = ?, location_id = ? where id = ?',
-        [clientId, deliveringUserId, locationId, rows[0].id]
-      );
-      result = updatedDelivery.affectedRows > 0
-        ? { status: 200, body: { could_approve: 'Y', pending_questions, beneficiary } }
-        : { status: 501, body: 'Could not update delivering_user_id' };
-    } else if (rows.length > 0 && rows[0].approved === 'N') {
-      if (approved === 'Y') {
-        const [approvedDelivery] = await connection.query(
-          'update delivery_beneficiary set approved = "Y" where id = ?', [rows[0].id]
-        );
-        result = approvedDelivery.affectedRows > 0
-          ? { status: 200, body: 'Beneficiary approved successfully' }
-          : { status: 502, body: 'Could not approve beneficiary' };
-      } else {
-        result = { status: 200, body: { could_approve: 'Y', pending_questions, beneficiary } };
-      }
-    } else {
-      const [createdDelivery] = await connection.query(
-        'insert into delivery_beneficiary(client_id, delivering_user_id, receiving_user_id, location_id) values(?,?,?,?)',
-        [clientId, deliveringUserId, receivingUserId, locationId]
-      );
-      result = createdDelivery.affectedRows > 0
-        ? { status: 200, body: { could_approve: 'Y', pending_questions, beneficiary } }
-        : { status: 503, body: 'Could not create delivery_beneficiary' };
-    }
-
-    if (result.status !== 200) {
-      throw new Error(result.body);
-    }
-
-    await connection.commit();
-    return result;
-  } catch (error) {
-    await connection.rollback();
-    throw error;
-  } finally {
-    connection.release();
-  }
-}
 
 router.post('/upload/beneficiaryQR/:locationId/:clientId', verifyToken, async (req, res) => {
   const cabecera = JSON.parse(req.data.data);
@@ -4350,16 +4190,19 @@ router.post('/upload/beneficiaryQR/:locationId/:clientId', verifyToken, async (r
           return res.status(400).json({ error: deliveryContext.error });
         }
 
-        const result = await processDeliveryTicket({
+        const pickup = {
           deliveringUserId: cabecera.id,
           receivingUserId: qr.id,
-          // Only the authenticated second phase can request approval. The QR
-          // identity parser itself always normalizes this field to N.
-          approved: approvalRequested ? 'Y' : 'N',
           locationId: deliveryContext.locationId,
           clientId: deliveryContext.clientId
+        };
+        if (!approvalRequested) {
+          return res.json(await previewFoodPickup(mysqlConnection, pickup, countPendingOnboardQuestions));
+        }
+        const result = await approveFoodPickup(mysqlConnection, {
+          ...pickup, expectedCount: req.body.expected_delivery_count
         });
-        res.status(result.status).json(result.body);
+        return res.status(result.status).json(result.body);
       } catch (error) {
         console.log(error + ' error qr 500: ' + new Date());
         logger.error(error);
@@ -4410,107 +4253,25 @@ router.post('/upload/beneficiaryPhone/:locationId/:clientId', verifyToken, async
         );
         receiving_user_id = row_receiving_user_id.length > 0 ? row_receiving_user_id[0].id : null;
       }
-      if (receiving_user_phone && receiving_user_id) {
-        // Confirmación en dos fases (clientes nuevos mandan confirmed=false en el
-        // primer intento; los viejos no mandan el campo y conservan el flujo directo):
-        // Antes de escribir, avisar por preguntas pendientes o entregas aprobadas
-        // durante el día de California. Este chequeo vive solo en el endpoint de
-        // teléfono; QR/PIN y los check-ins de salud usan otros flujos.
-        if (req.body.confirmed === false) {
-          const [pending_questions, same_day_deliveries] = await Promise.all([
-            countPendingOnboardQuestions(receiving_user_id, location_id),
-            getSameDayApprovedDeliveries(mysqlConnection, receiving_user_id)
-          ]);
-          if (pending_questions > 0 || same_day_deliveries.length > 0) {
-            const [beneficiaryRows] = await mysqlConnection.promise().query(
-              'select id, firstname, lastname from user where id = ?', [receiving_user_id]
-            );
-            return res.status(200).json({
-              requires_confirmation: true,
-              pending_questions,
-              same_day_deliveries,
-              beneficiary: beneficiaryRows.length > 0 ? beneficiaryRows[0] : null
-            });
-          }
-        }
-        const connection = await mysqlConnection.promise().getConnection();
-        try {
-          await connection.beginTransaction();
-
-          const [check_user_conditions] = await connection.query(
-            `SELECT
-                DATE(CONVERT_TZ(creation_date, '+00:00', 'America/Los_Angeles')) = DATE(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', 'America/Los_Angeles')) as registered_today,
-                (SELECT COUNT(*) FROM delivery_beneficiary WHERE receiving_user_id = ? AND approved = 'Y') as has_approved_delivery
-              FROM user WHERE id = ?`,
-            [receiving_user_id, receiving_user_id]
-          );
-
-          let update_query = 'update user set location_id = ?, client_id = ?';
-          const update_params = [location_id, client_id];
-          if (check_user_conditions.length > 0 &&
-            check_user_conditions[0].registered_today === 1 &&
-            check_user_conditions[0].has_approved_delivery === 0) {
-            update_query += ', first_location_id = ?';
-            update_params.push(location_id);
-          }
-          update_query += ' where id = ?';
-          update_params.push(receiving_user_id);
-          await connection.query(update_query, update_params);
-
-          await connection.query(
-            `delete from client_user
-              where user_id = ?
-                and client_id <> ?
-                and date(creation_date) = curdate()
-                and checked = 'N'`,
-            [receiving_user_id, client_id]
-          );
-          await connection.query(
-            `insert into client_user(user_id, client_id, checked)
-             values(?, ?, 'Y')
-             on duplicate key update checked = 'Y'`,
-            [receiving_user_id, client_id]
-          );
-
-          const rows = await getLatestSameDayDelivery(connection, {
-            locationId: location_id,
-            receivingUserId: receiving_user_id
-          });
-          let deliveryResult;
-
-          if (rows.length > 0 && rows[0].delivering_user_id === null) {
-            [deliveryResult] = await connection.query(
-              'update delivery_beneficiary set approved = "Y", client_id = ?, delivering_user_id = ?, location_id = ? where id = ?',
-              [client_id, delivering_user_id, location_id, rows[0].id]
-            );
-          } else if (rows.length > 0 && rows[0].approved === 'N') {
-            [deliveryResult] = await connection.query(
-              'update delivery_beneficiary set approved = "Y" where id = ?', [rows[0].id]
-            );
-          } else {
-            [deliveryResult] = await connection.query(
-              'insert into delivery_beneficiary(client_id, delivering_user_id, receiving_user_id, location_id, approved) values(?,?,?,?,?)',
-              [client_id, delivering_user_id, receiving_user_id, location_id, 'Y']
-            );
-          }
-
-          if (deliveryResult.affectedRows === 0) {
-            throw new Error('Could not approve beneficiary');
-          }
-
-          await connection.commit();
-          return res.json('Beneficiary approved successfully');
-        } catch (error) {
-          await connection.rollback();
-          throw error;
-        } finally {
-          connection.release();
-        }
-      } else {
-        res.status(400).json({ error: 'receiving_user_null' });
-        // error si no viene receiving_location_id
-        // res.status(200).json({ error: 'receiving_location_null' });
+      if (!receiving_user_phone || !receiving_user_id) {
+        return res.status(400).json({ error: 'receiving_user_null' });
       }
+      const pickup = {
+        deliveringUserId: delivering_user_id, receivingUserId: receiving_user_id,
+        locationId: location_id, clientId: client_id, phone: receiving_user_phone
+      };
+      // A phone choice already identifies the person. Ask again only for exceptions.
+      if (req.body.confirmed === false) {
+        const preview = await previewFoodPickup(mysqlConnection, pickup, countPendingOnboardQuestions);
+        if (preview.error) return res.status(400).json(preview);
+        if (preview.pending_questions > 0 || preview.same_day_deliveries.length > 0) {
+          return res.json({ ...preview, requires_confirmation: true });
+        }
+      }
+      const result = await approveFoodPickup(mysqlConnection, {
+          ...pickup, expectedCount: req.body.confirmed === true ? req.body.expected_delivery_count : 0
+      });
+      return res.status(result.status).json(result.body);
     } catch (error) {
       console.log(error);
       logger.error(error);
@@ -5339,6 +5100,7 @@ router.post('/onBoard', verifyToken, async (req, res) => {
             `SELECT db.id, db.location_id
              FROM delivery_beneficiary AS db
              WHERE db.delivering_user_id IS NULL
+               AND db.approved = 'N'
                AND db.receiving_user_id = ?
                AND DATE(CONVERT_TZ(db.creation_date, '+00:00', 'America/Los_Angeles')) = DATE(CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', 'America/Los_Angeles'))
              ORDER BY db.creation_date DESC
@@ -5356,13 +5118,13 @@ router.post('/onBoard', verifyToken, async (req, res) => {
           if (rows2.length > 0) {
             if (rows2[0].location_id === location_id) {
               const [rows3] = await mysqlConnection.promise().query(
-                'update delivery_beneficiary set last_onboarding_date = now() where id = ?',
+                "UPDATE delivery_beneficiary SET last_onboarding_date = NOW() WHERE id = ? AND delivering_user_id IS NULL AND approved = 'N'",
                 [rows2[0].id]
               );
             } else {
               // actualizar la locacion anterior por la nueva
               const [rows] = await mysqlConnection.promise().query(
-                'UPDATE delivery_beneficiary SET client_id = ?, receiving_user_id = ?, location_id = ?, last_onboarding_date = now() WHERE id = ?',
+                "UPDATE delivery_beneficiary SET client_id = ?, receiving_user_id = ?, location_id = ?, last_onboarding_date = NOW() WHERE id = ? AND delivering_user_id IS NULL AND approved = 'N'",
                 [client_id, user_id, location_id, rows2[0].id]
               );
             }
@@ -5833,7 +5595,7 @@ router.get('/phone/exists/search', async (req, res) => {
                                                             firstname, \
                                                             lastname, \
                                                             DATE_FORMAT(CONVERT_TZ(creation_date, "+00:00", "America/Los_Angeles"), "%m/%d/%Y") AS creation_date \
-                                                            from user where phone = ? AND enabled = "Y" AND role_id = 5 \
+                                                            from user where phone = ? AND enabled = "Y" AND deleted = "N" AND role_id = 5 \
                                                             order by id desc', [phone]);
       if (rows.length > 0) {
         res.json(rows);

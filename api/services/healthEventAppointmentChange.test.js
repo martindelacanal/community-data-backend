@@ -17,7 +17,7 @@ function clinic(t) {
     CREATE TABLE user (id INTEGER, deleted TEXT);
     CREATE TABLE health_event (id INTEGER, enabled TEXT, start_date TEXT, end_date TEXT, timezone TEXT);
     CREATE TABLE health_event_registration (id INTEGER, user_id INTEGER, health_event_id INTEGER, registration_role TEXT, status TEXT, reservation_version INTEGER, submitted_at TEXT);
-    CREATE TABLE health_event_scan (id INTEGER, registration_id INTEGER, scan_type TEXT);
+    CREATE TABLE health_event_scan (id INTEGER, registration_id INTEGER, scan_type TEXT, scanned_at TEXT DEFAULT CURRENT_TIMESTAMP);
     CREATE TABLE health_event_slot (id INTEGER, health_event_id INTEGER, service_key TEXT, enabled TEXT, capacity INTEGER, slot_date TEXT, start_time TEXT, end_time TEXT);
     CREATE TABLE health_event_appointment (id INTEGER PRIMARY KEY AUTOINCREMENT, registration_id INTEGER, slot_id INTEGER, medical_service TEXT, status TEXT DEFAULT 'booked', modification_date TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(registration_id, slot_id));
     CREATE TABLE health_event_registration_date (id INTEGER PRIMARY KEY, registration_id INTEGER, event_date TEXT, priority_service TEXT, UNIQUE(registration_id, event_date));
@@ -97,7 +97,7 @@ test('a full slot or a check-in preserves the original booking and attendance an
   sql.exec("UPDATE health_event_slot SET capacity = 1 WHERE id = 2");
   sql.exec("INSERT INTO health_event_appointment (registration_id, slot_id) VALUES (8, 2)");
   await assert.rejects(change(10, 'reschedule', 1, 2), { code: 'SLOT_FULL' });
-  sql.exec("INSERT INTO health_event_scan VALUES (1, 7, 'checkin')");
+  sql.exec("INSERT INTO health_event_scan (id,registration_id,scan_type) VALUES (1, 7, 'checkin')");
   await assert.rejects(change(10, 'cancel', 1), { code: 'RESERVATION_CLOSED' });
   assert.equal(sql.prepare("SELECT status FROM health_event_appointment WHERE id = 10 AND slot_id = 1").get().status, 'booked');
   assert.deepEqual(choices(), [[12,21],[13,23]]);

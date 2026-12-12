@@ -49,14 +49,15 @@ const concluded = new Set(['completed', 'completado', 'referred', 'referido/a', 
   'rechazo el tratamiento', 'no treatment needed', 'no necesitaba tratamiento']);
 const leftBeforeService = new Set(['left before service', 'se retiro antes de ser atendido/a']);
 
-function priorDayBooking(appointment, event, today) {
+function pendingBooking(appointment, event, today, checkedIn) {
   const day = toSqlDateString(appointment.slot_date);
-  return appointment.status === 'booked' && day >= toSqlDateString(event.start_date) && day < today &&
+  return appointment.status === 'booked' && day >= toSqlDateString(event.start_date) &&
+    (day < today || (checkedIn && day === today)) &&
     today <= toSqlDateString(event.end_date);
 }
 
-function returnEligibility(appointment, event, today, visits) {
-  if (!priorDayBooking(appointment, event, today)) return 'ineligible';
+function returnEligibility(appointment, event, today, visits, checkedIn = false) {
+  if (!pendingBooking(appointment, event, today, checkedIn)) return 'ineligible';
   const service = normalized(appointment.service_key);
   const origin = toSqlDateString(appointment.slot_date);
   let eligibility = 'eligible';
@@ -75,13 +76,18 @@ function returnEligibility(appointment, event, today, visits) {
 
 // Shared by the admin list and the locked write. The write also rechecks
 // capacity under the slot lock, so a choice becoming full cannot overbook it.
-function targetProblem(action, previous, target, otherBookings, event, now) {
+function targetProblem(action, previous, target, otherBookings, event, now, lastCheckin) {
   const returning = action === 'reschedule_return';
+  // A participant already at the desk may move to an ongoing session today.
+  // Keep advance bookings and next-day returns limited to future start times.
+  const atDeskToday = returning && toSqlDateString(previous.slot_date) === now.slice(0, 10) &&
+    lastCheckin && nowInTimezone(event.timezone, new Date(lastCheckin)).slice(0, 10) === now.slice(0, 10);
   if (!target || (!returning && target.enabled !== 'Y') ||
       target.slot_date < toSqlDateString(event.start_date) || target.slot_date > toSqlDateString(event.end_date) ||
-      (returning && target.slot_date !== now.slice(0, 10)) || target.slot_date + ' ' + target.start_time <= now) return 'SLOT_NOT_FOUND';
+      (returning && target.slot_date !== now.slice(0, 10)) ||
+      target.slot_date + ' ' + (atDeskToday ? target.end_time : target.start_time) <= now) return 'SLOT_NOT_FOUND';
   if (target.service_key !== previous.service_key) return 'SERVICE_MISMATCH';
-  if (action === 'reschedule' && target.id === previous.slot_id) return 'APPOINTMENT_CHANGED';
+  if (action !== 'rebook' && target.id === previous.slot_id) return 'APPOINTMENT_CHANGED';
   try {
     medicalServiceForBooking(target, previous.medical_service);
   } catch (error) {
@@ -96,25 +102,27 @@ function targetProblem(action, previous, target, otherBookings, event, now) {
   return null;
 }
 
-async function adminReturnOptions(db, registration, appointments) {
+async function adminReturnOptions(db, registration, appointments, lastCheckin) {
+  const checkedIn = Boolean(lastCheckin);
   const now = nowInTimezone(registration.timezone);
   const today = now.slice(0, 10);
-  const prior = appointments.filter(a => priorDayBooking(a, registration, today));
+  const pending = appointments.filter(a => pendingBooking(a, registration, today, checkedIn));
   const byAppointment = new Map();
   const slots = new Map();
-  if (prior.length) {
+  if (pending.length) {
     const [visits, candidates] = await Promise.all([
       fetchReturnVisits(db, registration.health_event_id, registration.id, registration.timezone),
       fetchSlotsWithBooked(db, registration.health_event_id, true)
     ]);
-    for (const appointment of prior) {
-      const eligibility = returnEligibility(appointment, registration, today, visits);
+    for (const appointment of pending) {
+      const eligibility = returnEligibility(appointment, registration, today, visits, checkedIn);
       if (eligibility === 'ineligible') continue;
       const others = appointments.filter(a => a.id !== appointment.id && a.status === 'booked');
-      const choices = candidates.filter(s => !targetProblem('reschedule_return', appointment, s, others, registration, now) &&
+      const choices = candidates.filter(s => !targetProblem('reschedule_return', appointment, s, others, registration, now, lastCheckin) &&
         !appointments.some(a => a.slot_id === s.id && a.status !== 'cancelled'));
       for (const slot of choices) slots.set(slot.id, slot);
       byAppointment.set(appointment.id, { can_reschedule_return: true, return_requires_confirmation: eligibility === 'confirm',
+        return_same_day: toSqlDateString(appointment.slot_date) === today,
         return_slot_ids: choices.map(s => s.id) });
     }
   }

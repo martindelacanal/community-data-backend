@@ -53,7 +53,7 @@ const healthEventWristbands = require('../services/healthEventWristbands');
 const { buildReservationUrl, manageReservation, cancelRegistrationAsManager, readReservationToken, lockActiveClinicManager, ReservationError } = require('../services/healthEventReservation');
 const { saveParticipantRegistration } = require('../services/healthEventParticipantRegistration');
 const { medicalServiceRequiredSql, medicalServiceCodes } = require('../utils/healthMedicalService');
-const { bookAppointments, readMedicalServiceCounts, fetchSlotsWithBooked, fetchReplacementSlots } = require('../services/healthEventAppointments');
+const { bookAppointments, readMedicalServiceCounts, fetchSlotsWithBooked, fetchPublicSlots, fetchReplacementSlots, validateSlotSchedule } = require('../services/healthEventAppointments');
 const { changeAppointment, AppointmentChangeError } = require('../services/healthEventAppointmentChange');
 const { adminReturnOptions } = require('../services/healthEventAppointmentReturn');
 const onsiteRegistration = require('../services/healthEventOnsiteRegistration');
@@ -74,7 +74,7 @@ const MAPS_TO_VALUES = new Set(['attend_date', 'priority_service', ...PROFILE_MA
 
 const { validPersonName, validBirthDate, lockParticipantIdentity, findDuplicateParticipant } = require('../utils/participantIdentity');
 const { validPrivacyConsent, savePrivacyConsent } = require('../services/volunteerPrivacyConsent');
-const { checkoutValidation, readRegistrationAnswers, findEventEntry, recordInferredEntry } = require('../utils/eventCheckout');
+const { checkoutValidation, validAnswer, readRegistrationAnswers, findEventEntry, recordInferredEntry } = require('../utils/eventCheckout');
 const router = express.Router();
 
 const bucketName = process.env.BUCKET_NAME;
@@ -278,7 +278,7 @@ async function getEventById(id) {
 // must not create an account or enrollment after the operator closes intake.
 async function lockParticipantIntake(db, eventId) {
   const [[event]] = await db.query(
-    `SELECT enabled, timezone, end_date, registration_opens_at, registration_closes_at, beneficiary_registration_paused
+    `SELECT enabled, timezone, start_date, end_date, registration_opens_at, registration_closes_at, beneficiary_registration_paused
        FROM health_event WHERE id = ? LOCK IN SHARE MODE`, [eventId]);
   return event;
 }
@@ -311,14 +311,14 @@ function publicEventShape(event, audience = 'beneficiary') {
 }
 
 /** Load forms (+questions +options) for an event/audience. standId only for 'checkout'. */
-async function fetchForms(eventId, audience, standId = null) {
+async function fetchForms(eventId, audience, standId = null, executor = mysqlConnection.promise()) {
   const params = [eventId, audience];
   let standFilter = '';
   if (audience === 'checkout' && standId) {
     standFilter = ' AND f.stand_id = ?';
     params.push(standId);
   }
-  const [forms] = await mysqlConnection.promise().query(
+  const [forms] = await executor.query(
     `SELECT f.id, f.audience, f.stand_id, f.title_en, f.title_es, f.intro_en, f.intro_es,
             f.section_order, f.required_before_qr, f.enabled
      FROM health_event_form f
@@ -327,7 +327,7 @@ async function fetchForms(eventId, audience, standId = null) {
   if (!forms.length) return [];
 
   const formIds = forms.map(f => f.id);
-  const [questions] = await mysqlConnection.promise().query(
+  const [questions] = await executor.query(
     `SELECT q.* FROM health_event_question q
      WHERE q.form_id IN (${formIds.map(() => '?').join(',')}) AND q.enabled = 'Y'
      ORDER BY q.sort_order ASC, q.id ASC`, formIds);
@@ -335,7 +335,7 @@ async function fetchForms(eventId, audience, standId = null) {
   const questionIds = questions.map(q => q.id);
   let options = [];
   if (questionIds.length) {
-    const [optionRows] = await mysqlConnection.promise().query(
+    const [optionRows] = await executor.query(
       `SELECT o.* FROM health_event_question_option o
        WHERE o.question_id IN (${questionIds.map(() => '?').join(',')}) AND o.enabled = 'Y'
        ORDER BY o.sort_order ASC, o.id ASC`, questionIds);
@@ -506,6 +506,7 @@ async function upsertAnswers(connection, registrationId, items, questionsById, s
 
     let answerId;
     if (existing.length) {
+      if (source === 'entry-desk') throw new onsiteRegistration.OnsiteError('REGISTRATION_CHANGED');
       answerId = existing[0].id;
       await connection.query(
         'UPDATE health_event_answer SET answer_text = ?, answer_number = ?, answer_date = ?, other_text = ?, source = ? WHERE id = ?',
@@ -529,7 +530,7 @@ async function upsertAnswers(connection, registrationId, items, questionsById, s
 }
 
 /** Derive attendance dates + priority services from submitted answers and sync registration_date rows. */
-async function syncRegistrationDates(connection, registrationId, items, questionsById) {
+async function syncRegistrationDates(connection, registrationId, items, questionsById, preservePriority = false) {
   const dates = new Map(); // 'YYYY-MM-DD' -> priority_service|null
   for (const item of items || []) {
     const question = questionsById.get(item.question_id);
@@ -555,7 +556,8 @@ async function syncRegistrationDates(connection, registrationId, items, question
       [registrationId, date]);
     if (existing.length) {
       if (priority) {
-        await connection.query('UPDATE health_event_registration_date SET priority_service = ? WHERE id = ?',
+        await connection.query('UPDATE health_event_registration_date SET priority_service = ? WHERE id = ?' +
+          (preservePriority ? ' AND priority_service IS NULL' : ''),
           [priority, existing[0].id]);
       }
     } else {
@@ -879,7 +881,7 @@ router.get('/health-events/:slug/forms', async (req, res) => {
     }
     const open = isRegistrationOpen(event, audience);
     const forms = open ? await fetchForms(event.id, audience) : [];
-    const slots = open && audience === 'beneficiary' ? await fetchSlotsWithBooked(mysqlConnection.promise(), event.id) : [];
+    const slots = open && audience === 'beneficiary' ? await fetchPublicSlots(mysqlConnection.promise(), event.id, event) : [];
     const displayForms = audience === 'beneficiary' && req.query.medical_service_picker !== 'inline'
       ? withLegacyMedicalQuestions(forms, slots) : forms;
     res.status(200).json({ event: publicEventShape(event, audience), forms: displayForms, slots });
@@ -1062,7 +1064,7 @@ router.post('/health-events/:slug/register', async (req, res) => {
     // Mapped demographic answers also complete the Bienestar profile (empty fields only).
     await applyProfileAnswers(connection, userId, questionsById, answers);
     await syncRegistrationDates(connection, registrationId, answers, questionsById);
-    await bookAppointments(connection, registrationId, appointments, event.id);
+    await bookAppointments(connection, registrationId, appointments, event.id, intake, registration.already_registered);
 
     await connection.commit();
 
@@ -1090,11 +1092,11 @@ router.post('/health-events/:slug/register', async (req, res) => {
     if (connection) {
       try { await connection.rollback(); } catch (e) { /* noop */ }
     }
-    if (error.code === 'REGISTRATION_CHANGED') return res.status(409).json({ error: error.code });
+    if (['REGISTRATION_CHANGED', 'ALREADY_REGISTERED'].includes(error.code)) return res.status(409).json({ error: error.code });
     if (error.code === 'MEDICAL_SERVICE_REQUIRED' || error.code === 'INVALID_MEDICAL_SERVICE') {
       return res.status(400).json({ error: error.code, slot_id: error.slot_id });
     }
-    if (error.code === 'SLOT_FULL' || error.code === 'SLOT_NOT_FOUND') {
+    if (['SLOT_FULL', 'SLOT_NOT_FOUND', 'APPOINTMENT_CONFLICT'].includes(error.code)) {
       return res.status(409).json({ error: error.code, slot_id: error.slot_id });
     }
     if (error && error.code === 'ER_DUP_ENTRY') {
@@ -1339,7 +1341,7 @@ async function loadPendingRequiredQuestionContext(
   registrationId,
   executor = mysqlConnection.promise()
 ) {
-  const forms = await fetchForms(eventId, 'beneficiary');
+  const forms = await fetchForms(eventId, 'beneficiary', null, executor);
   const gatingForms = forms.filter(f => f.required_before_qr === 'Y');
   if (!gatingForms.length) {
     return { pendingCount: 0, pendingForms: [], answersByQuestion: new Map(), answeredIds: new Set() };
@@ -1747,7 +1749,8 @@ router.post('/health-events/scan', verifyToken, requireVolunteer, async (req, re
     }
 
     const [standRows] = await mysqlConnection.promise().query(
-      `SELECT s.*, he.timezone AS event_timezone, he.end_date AS event_end_date
+      `SELECT s.*, he.timezone AS event_timezone, he.end_date AS event_end_date,
+              he.start_date AS event_start_date, he.enabled AS event_enabled
        FROM health_event_stand s
        INNER JOIN health_event he ON he.id = s.health_event_id
        WHERE s.id = ? AND s.health_event_id = ? AND s.enabled = "Y" LIMIT 1`,
@@ -1772,13 +1775,24 @@ router.post('/health-events/scan', verifyToken, requireVolunteer, async (req, re
     if (hasEventEnded({ timezone: stand.event_timezone, end_date: stand.event_end_date })) {
       return res.status(410).json({ error: 'EVENT_ENDED' });
     }
+    if (stand.event_enabled !== 'Y' || nowInTimezone(stand.event_timezone).slice(0, 10) < toSqlDateString(stand.event_start_date)) {
+      return res.status(409).json({ error: 'EVENT_INACTIVE' });
+    }
 
-    // ---- Identity resolution: wristband | QR | PIN | phone ----
+    // ---- Identity resolution: entry directory | wristband | QR | PIN | phone ----
     let scannedUserId = NaN;
     let identityMethod = null;
     let wristbandIdentity = null;
     let wristbandSource = null;
-    if (req.body.wristband_uid != null) {
+    if (req.body.registration_id != null) {
+      if (stand.is_entry !== 'Y' || eventCheckout) return res.status(403).json({ error: 'FORBIDDEN' });
+      if (![req.body.registration_id, req.body.user_id].every(id => Number.isSafeInteger(id) && id > 0)
+          || ['qr', 'pin', 'phone', 'wristband_uid', 'service_id'].some(field => req.body[field] != null)) {
+        return res.status(400).json({ error: 'INVALID_DATA' });
+      }
+      identityMethod = 'directory';
+      scannedUserId = req.body.user_id;
+    } else if (req.body.wristband_uid != null) {
       if (['qr', 'pin', 'phone'].some(field => req.body[field] != null)) {
         return res.status(400).json({ error: 'INVALID_DATA' });
       }
@@ -1851,11 +1865,20 @@ router.post('/health-events/scan', verifyToken, requireVolunteer, async (req, re
     connection = await mysqlConnection.promise().getConnection();
     await connection.beginTransaction();
 
+    if (identityMethod === 'directory') {
+      const event = await onsiteRegistration.lockEntryDesk(connection, req.currentUser, eventId, standId);
+      stand.event_timezone = event.timezone;
+    }
+
     // Serialize every scan for this beneficiary. This closes the race where
     // two cameras/requests could both observe the same open state and insert.
     const [userRows] = await connection.query(
-      'SELECT id, firstname, lastname, enabled FROM user WHERE id = ? AND deleted = "N" LIMIT 1 FOR UPDATE',
+      'SELECT id, firstname, lastname, enabled, role_id FROM user WHERE id = ? AND deleted = "N" LIMIT 1 FOR UPDATE',
       [scannedUserId]);
+    if (identityMethod === 'directory' && (userRows[0]?.role_id !== 5 || userRows[0]?.enabled !== 'Y')) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'NOT_REGISTERED' });
+    }
     if (!userRows.length || userRows[0].enabled !== 'Y') {
       await connection.rollback();
       return res.status(404).json({ error: 'USER_NOT_FOUND' });
@@ -1867,7 +1890,8 @@ router.post('/health-events/scan', verifyToken, requireVolunteer, async (req, re
     let [regRows] = await connection.query(
       'SELECT * FROM health_event_registration WHERE health_event_id = ? AND user_id = ? AND registration_role = ? LIMIT 1 FOR UPDATE',
       [eventId, scannedUserId, participantRole]);
-    if (regRows.length && regRows[0].status !== 'registered') {
+    if ((regRows.length && regRows[0].status !== 'registered') ||
+        (identityMethod === 'directory' && regRows[0]?.id !== req.body.registration_id)) {
       await connection.rollback();
       return res.status(404).json({ error: 'NOT_REGISTERED' });
     }
@@ -2031,12 +2055,15 @@ router.post('/health-events/scan', verifyToken, requireVolunteer, async (req, re
       // preguntas requeridas del evento, avisar al voluntario ANTES de registrar
       // el check-in y dejar que decida (clientes nuevos mandan confirmed=false en
       // el primer intento; los viejos no mandan el campo y conservan el flujo directo).
-      if (!duplicate && scanType === 'checkin' && preExistingRegistration && req.body.confirmed === false) {
-        const pendingRequired = await countPendingRequiredQuestions(eventId, registration.id);
+      if (!duplicate && scanType === 'checkin' && preExistingRegistration &&
+          (req.body.confirmed === false || (identityMethod === 'directory' && req.body.confirmed !== true))) {
+        const pendingRequired = await countPendingRequiredQuestions(eventId, registration.id, connection);
         if (pendingRequired > 0) {
           await connection.rollback();
           return res.status(200).json({
             requires_confirmation: true,
+            ...(stand.is_entry === 'Y' && await canOperateHealthStand(req.currentUser, eventId, standId, connection)
+              ? { registration_id: registration.id } : {}),
             pending_required_questions: pendingRequired,
             person
           });
@@ -2112,7 +2139,9 @@ router.post('/health-events/scan', verifyToken, requireVolunteer, async (req, re
     if (connection) {
       try { await connection.rollback(); } catch (e) { /* noop */ }
     }
-    if (error instanceof HealthWristbandError) return res.status(error.status).json({ error: error.code });
+    if (error instanceof HealthWristbandError || error instanceof onsiteRegistration.OnsiteError) {
+      return res.status(error.status).json({ error: error.code });
+    }
     logger.error('POST /health-events/scan error: ' + error.message);
     res.status(500).json({ error: 'INTERNAL', message: 'Internal server error' });
   } finally {
@@ -2129,6 +2158,9 @@ router.post('/health-events/event-checkout', verifyToken, requireVolunteer, asyn
     const event = await getEventById(eventId);
     if (!event || event.enabled !== 'Y') return res.status(404).json({ error: 'NOT_FOUND' });
     if (hasEventEnded(event)) return res.status(410).json({ error: 'EVENT_ENDED' });
+    if (nowInTimezone(event.timezone).slice(0, 10) < toSqlDateString(event.start_date)) {
+      return res.status(409).json({ error: 'EVENT_INACTIVE' });
+    }
     const [[stand]] = await mysqlConnection.promise().query('SELECT id, is_exit FROM health_event_stand WHERE id=? AND health_event_id=? AND (is_entry="Y" OR is_exit="Y") AND enabled="Y"', [standId, eventId]);
     if (!stand) return res.status(400).json({ error: 'ENTRY_STAND_REQUIRED' });
     connection = await mysqlConnection.promise().getConnection();
@@ -2363,9 +2395,9 @@ async function canOperateEntryDesk(currentUser, eventId) {
 }
 
 /** A hardware UID never grants an operator permissions by itself. */
-async function canOperateHealthStand(currentUser, eventId, standId) {
+async function canOperateHealthStand(currentUser, eventId, standId, executor = mysqlConnection.promise()) {
   if (ADMIN_ROLES.includes(currentUser.role)) return true;
-  const [rows] = await mysqlConnection.promise().query(
+  const [rows] = await executor.query(
     `SELECT r.id FROM health_event_registration r
      INNER JOIN user u ON u.id = r.user_id
      INNER JOIN health_event_volunteer_assignment a ON a.health_event_id = r.health_event_id AND a.user_id = r.user_id
@@ -2531,8 +2563,72 @@ router.post('/health-events/:id(\\d+)/wristbands/resolve', verifyToken, requireV
   } catch (error) { wristbandFailure(res, error, 'resolve'); }
 });
 
+// Assisted intake offers the next visible questions only. It never exposes saved
+// answers or lets a desk operator give consent on behalf of the participant.
+async function assistAtEntry(req, res) {
+  const eventId = Number(req.params.id);
+  const registrationId = Number(req.params.registrationId);
+  const write = req.method === 'POST';
+  const standId = write ? req.body.stand_id : Number(req.query.stand_id);
+  const answers = req.body?.answers;
+  res.set('Cache-Control', 'private, no-store');
+  if (write && req.body.participant_permission !== true) return res.status(400).json({ error: 'PERMISSION_REQUIRED' });
+  if (write && (!Array.isArray(answers) || !answers.length ||
+    new Set(answers.map(a => a?.question_id)).size !== answers.length)) {
+    return res.status(400).json({ error: 'INVALID_ANSWERS' });
+  }
+  let db;
+  try {
+    db = await mysqlConnection.promise().getConnection();
+    await db.beginTransaction();
+    await onsiteRegistration.lockEntryDesk(db, req.currentUser, eventId, standId);
+    const [[registration]] = await db.query(
+      `SELECT r.user_id, r.reservation_version FROM health_event_registration r
+        JOIN user u ON u.id = r.user_id AND u.role_id = 5 AND u.enabled = 'Y' AND u.deleted = 'N'
+        WHERE r.id = ? AND r.health_event_id = ? AND r.status = 'registered' AND r.registration_role = 'beneficiary'
+        FOR UPDATE`, [registrationId, eventId]);
+    if (!registration) throw new onsiteRegistration.OnsiteError('NOT_REGISTERED', 404);
+    const context = await loadPendingRequiredQuestionContext(eventId, registrationId, db);
+    const forms = context.pendingForms.map(form => ({
+      ...form,
+      questions: form.questions.filter(q => q.required === 'Y' && context.visible.has(q.id) &&
+        !context.answeredIds.has(q.id) && ['single', 'multiple', 'text', 'number', 'date'].includes(q.question_type))
+        .map(q => ({ ...q, depends_on_question_id: null, depends_on_option_id: null }))
+    })).filter(form => form.questions.length);
+    if (!write) {
+      await db.commit();
+      return res.json({ registration_id: registrationId, reservation_version: registration.reservation_version,
+        forms, pending_required_questions: context.pendingCount });
+    }
+    const byId = new Map(forms.flatMap(f => f.questions).map(q => [q.id, q]));
+    if (registration.reservation_version !== req.body.reservation_version || answers.some(a => !byId.has(a?.question_id))) {
+      throw new onsiteRegistration.OnsiteError('REGISTRATION_CHANGED');
+    }
+    if (answers.some(a => !validAnswer(byId.get(a.question_id), a))) {
+      throw new onsiteRegistration.OnsiteError('INVALID_ANSWERS', 400);
+    }
+    const saved = await upsertAnswers(db, registrationId, answers, byId, 'entry-desk');
+    await applyProfileAnswers(db, registration.user_id, byId, answers);
+    await syncRegistrationDates(db, registrationId, answers, byId, true);
+    const pending = await countPendingRequiredQuestions(eventId, registrationId, db);
+    await db.commit();
+    return res.json({ saved, pending_required_questions: pending });
+  } catch (error) {
+    if (db) await db.rollback();
+    if (error instanceof onsiteRegistration.OnsiteError) return res.status(error.status).json({ error: error.code });
+    logger.error('Assisted clinic questions: ' + (error.code || error.name));
+    return res.status(500).json({ error: 'INTERNAL' });
+  } finally {
+    if (db) db.release();
+  }
+}
+router.route('/health-events/:id(\\d+)/registrants/:registrationId(\\d+)/pending-questions')
+  .get(verifyToken, requireVolunteer, assistAtEntry)
+  .post(verifyToken, requireVolunteer, assistAtEntry);
+
 /** Paged beneficiary registrant list for entry-stand volunteers (search included). */
 router.get('/health-events/:id(\\d+)/registrants', verifyToken, requireVolunteer, async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
   try {
     const eventId = Number(req.params.id);
     if (!(await canOperateEntryDesk(req.currentUser, eventId))) {
@@ -2556,14 +2652,17 @@ router.get('/health-events/:id(\\d+)/registrants', verifyToken, requireVolunteer
               u.reset_password, u.password AS password_hash, r.source, r.submitted_at,
               (SELECT GROUP_CONCAT(DATE_FORMAT(d.event_date, '%Y-%m-%d') ORDER BY d.event_date SEPARATOR ', ')
                  FROM health_event_registration_date d WHERE d.registration_id = r.id) AS dates,
-              (SELECT COUNT(*) FROM health_event_scan s
-                 WHERE s.registration_id = r.id AND s.scan_type = 'checkin') AS checkins,
+              (SELECT COUNT(*) FROM health_event_scan s JOIN health_event_stand st ON st.id = s.stand_id
+                 WHERE s.registration_id = r.id AND s.scan_type = 'checkin' AND st.is_entry = 'Y'
+                   AND DATE(COALESCE(CONVERT_TZ(s.scanned_at, @@session.time_zone, e.timezone), s.scanned_at))
+                       = DATE(COALESCE(CONVERT_TZ(NOW(), @@session.time_zone, e.timezone), NOW()))) AS checkins,
               (SELECT GROUP_CONCAT(CONCAT(sl.service_key, ' ', DATE_FORMAT(sl.slot_date, '%m/%d'), ' ',
-                      TIME_FORMAT(sl.start_time, '%H:%i'), ' [', a.status, ']')
+                      TIME_FORMAT(sl.start_time, '%H:%i'))
                       ORDER BY sl.slot_date, sl.start_time, a.id SEPARATOR ' | ')
                  FROM health_event_appointment a INNER JOIN health_event_slot sl ON sl.id = a.slot_id
-                 WHERE a.registration_id = r.id) AS appointment_summary
+                 WHERE a.registration_id = r.id AND a.status = 'booked') AS appointment_summary
        FROM health_event_registration r INNER JOIN user u ON u.id = r.user_id
+       JOIN health_event e ON e.id = r.health_event_id
        WHERE r.health_event_id = ? AND r.registration_role = 'beneficiary' AND r.status = 'registered'${searchFilter}
        ORDER BY u.firstname ASC, u.lastname ASC, r.id DESC
        LIMIT ? OFFSET ?`, [...params, pageSize, (page - 1) * pageSize]);
@@ -3536,10 +3635,11 @@ router.get('/health-events/registrations/:registrationId(\\d+)', verifyToken, re
 
     const activeRegistration = registration.registration_role === 'beneficiary' && registration.status === 'registered'
       && registration.deleted === 'N' && registration.event_enabled === 'Y' && !hasEventEnded(registration);
-    const canManage = activeRegistration && !scans.some(scan => scan.scan_type === 'checkin');
+    const lastCheckin = scans.findLast(scan => scan.scan_type === 'checkin');
+    const canManage = activeRegistration && !lastCheckin;
     const availableSlots = canManage ? await fetchReplacementSlots(mysqlConnection.promise(), registration.health_event_id,
       registration, appointments.filter(appointment => appointment.current_reservation)) : [];
-    const returns = activeRegistration ? await adminReturnOptions(mysqlConnection.promise(), registration, appointments)
+    const returns = activeRegistration ? await adminReturnOptions(mysqlConnection.promise(), registration, appointments, lastCheckin?.scanned_at)
       : { byAppointment: new Map(), slots: new Map() };
     const slotsById = new Map(availableSlots.map(s => [s.id, s]));
     for (const slot of returns.slots.values()) slotsById.set(slot.id, slot);
@@ -3959,12 +4059,17 @@ router.put('/health-events/:id(\\d+)/slots', verifyToken, requireAdmin, async (r
     connection = await mysqlConnection.promise().getConnection();
     await connection.beginTransaction();
 
-    const generate = req.body.generate;
-    if (generate && generate.service_key && Array.isArray(generate.dates)) {
-      const interval = Number.parseInt(generate.interval_minutes, 10) || 60;
-      const from = String(generate.from || '08:00');
-      const to = String(generate.to || '16:00');
-      const capacity = generate.capacity != null ? Number.parseInt(generate.capacity, 10) : null;
+    const [[event]] = await connection.query(
+      'SELECT start_date, end_date FROM health_event WHERE id = ? LOCK IN SHARE MODE', [id]);
+    const schedule = validateSlotSchedule(req.body, event);
+    if (!schedule) {
+      await connection.rollback();
+      return res.status(400).json({ error: 'INVALID_SLOT_SCHEDULE' });
+    }
+    const { generate, updates } = schedule;
+    if (generate) {
+      const { interval_minutes: interval, from, to } = generate;
+      const capacity = generate.capacity != null ? Number(generate.capacity) : null;
       for (const date of generate.dates) {
         const slotDate = toSqlDateString(date);
         let [h, m] = from.split(':').map(Number);
@@ -3975,7 +4080,7 @@ router.put('/health-events/:id(\\d+)/slots', verifyToken, requireAdmin, async (r
           const end = `${String(Math.floor(endTotal / 60)).padStart(2, '0')}:${String(endTotal % 60).padStart(2, '0')}:00`;
           await connection.query(
             'INSERT INTO health_event_slot(health_event_id, service_key, slot_date, start_time, end_time, capacity) \
-             VALUES (?,?,?,?,?,?) ON DUPLICATE KEY UPDATE enabled = "Y"',
+             VALUES (?,?,?,?,?,?) ON DUPLICATE KEY UPDATE id = id',
             [id, String(generate.service_key).slice(0, 40), slotDate, start, end, capacity]);
           m += interval;
           h += Math.floor(m / 60);
@@ -3984,13 +4089,11 @@ router.put('/health-events/:id(\\d+)/slots', verifyToken, requireAdmin, async (r
       }
     }
 
-    const updates = Array.isArray(req.body.update) ? req.body.update : [];
     for (const update of updates) {
-      const slotId = Number.parseInt(update.id, 10);
-      if (!Number.isInteger(slotId)) continue;
+      const slotId = Number(update.id);
       await connection.query(
         'UPDATE health_event_slot SET capacity = ?, enabled = ? WHERE id = ? AND health_event_id = ?',
-        [update.capacity != null ? Number.parseInt(update.capacity, 10) : null,
+        [update.capacity != null ? Number(update.capacity) : null,
           update.enabled === 'N' ? 'N' : 'Y', slotId, id]);
     }
 

@@ -108,7 +108,7 @@ async function changeAppointment(pool, registrationId, appointmentId, change, ac
       `SELECT e.enabled, DATE_FORMAT(e.start_date,'%Y-%m-%d') AS start_date, DATE_FORMAT(e.end_date,'%Y-%m-%d') AS end_date, e.timezone
        FROM health_event e JOIN user u ON u.id = ? AND u.deleted = 'N' WHERE e.id = ?`, [reg.user_id, reg.health_event_id]);
     const [[checkin]] = await db.query(
-      "SELECT id FROM health_event_scan WHERE registration_id = ? AND scan_type = 'checkin' LIMIT 1", [registrationId]);
+      "SELECT id, scanned_at FROM health_event_scan WHERE registration_id = ? AND scan_type = 'checkin' ORDER BY scanned_at DESC LIMIT 1", [registrationId]);
     if (reg.status !== 'registered' || event?.enabled !== 'Y' || hasEventEnded(event) || (checkin && !returning)) {
       throw new AppointmentChangeError('RESERVATION_CLOSED');
     }
@@ -141,12 +141,12 @@ async function changeAppointment(pool, registrationId, appointmentId, change, ac
     const visits = returning ? await fetchReturnVisits(db, reg.health_event_id, registrationId, event.timezone, true) : [];
     const now = nowInTimezone(event.timezone);
     if (returning) {
-      const eligibility = returnEligibility(previous, event, now.slice(0, 10), visits);
+      const eligibility = returnEligibility(previous, event, now.slice(0, 10), visits, Boolean(checkin));
       if (eligibility === 'ineligible') throw new AppointmentChangeError('RETURN_NOT_ELIGIBLE');
       if (eligibility === 'confirm' && change.confirm_pending !== true) throw new AppointmentChangeError('RETURN_CONFIRMATION_REQUIRED');
     }
     const others = appointments.filter(a => a.id !== appointmentId && a.status === 'booked');
-    const problem = targetProblem(action, previous, target, others, event, now);
+    const problem = targetProblem(action, previous, target, others, event, now, checkin?.scanned_at);
     if (problem) throw new AppointmentChangeError(problem);
     if (target.capacity != null) {
       const [[{ booked }]] = await db.query(
@@ -159,13 +159,14 @@ async function changeAppointment(pool, registrationId, appointmentId, change, ac
     if (priorAtTarget && priorAtTarget.status !== 'cancelled') throw new AppointmentChangeError('APPOINTMENT_CONFLICT');
     if (priorAtTarget) await db.query('DELETE FROM health_event_appointment WHERE id = ?', [priorAtTarget.id]);
     if (returning) {
-      // Keep the original day and its submitted form answers. For imports whose
-      // only record of that day was the booked slot, retain it in the day roster.
-      await db.query(`INSERT IGNORE INTO health_event_registration_date (registration_id,event_date,priority_service)
-        VALUES (?,?,?)`, [registrationId, previous.slot_date, previous.service_key]);
-      await db.query(`INSERT INTO health_event_registration_date (registration_id,event_date,priority_service)
-        VALUES (?,?,?) ON DUPLICATE KEY UPDATE priority_service = COALESCE(priority_service, ?)`,
-        [registrationId, target.slot_date, target.service_key, target.service_key]);
+      // A change of time on the same day never changes the participant's dates or priorities.
+      if (previous.slot_date !== target.slot_date) {
+        await db.query(`INSERT IGNORE INTO health_event_registration_date (registration_id,event_date,priority_service)
+          VALUES (?,?,?)`, [registrationId, previous.slot_date, previous.service_key]);
+        await db.query(`INSERT INTO health_event_registration_date (registration_id,event_date,priority_service)
+          VALUES (?,?,?) ON DUPLICATE KEY UPDATE priority_service = COALESCE(priority_service, ?)`,
+          [registrationId, target.slot_date, target.service_key, target.service_key]);
+      }
       await db.query("UPDATE health_event_appointment SET status = 'rescheduled' WHERE id = ?", [appointmentId]);
     } else {
       await moveAttendance(db, registrationId, reg.health_event_id, previous, target, others);

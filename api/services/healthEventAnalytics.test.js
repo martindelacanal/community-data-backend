@@ -775,3 +775,27 @@ test('the workbook holds one sheet per dataset and reads back intact', () => {
   const volTwo = volunteers.find(row => row['Volunteer'] === 'Vol Two');
   assert.equal(volTwo['Total scans'], 3);
 });
+
+test('partial scan selections do not turn attendance elsewhere into no-shows or cancellations', () => {
+  const { result, filters, snapshot } = build({ stand_ids: '3' });
+  const sheet = analytics.buildTable('attendance', snapshot, result, filters, 'es');
+  assert.equal(result.kpis.attended_beneficiaries, 1);
+  for (const row of result.attendance_by_day) {
+    assert.equal(row.show_rate, null);
+    assert.equal(row.no_show, null);
+    assert.equal(row.cancelled, null);
+  }
+  assert.deepEqual(sheet.rows[0].slice(4, 7), ['', '', '']);
+  const day = build({ from: '2026-08-08', to: '2026-08-08' }).result;
+  assert.equal(day.attendance_by_day[0].no_show, 1);
+  assert.equal(day.filters_label, '2026-08-08');
+});
+
+test('scan searches tolerate accents and formatted phone numbers', () => {
+  const snapshot = buildSnapshot();
+  const scan = { ...snapshot.scans[0], person_name: 'María León', person_phone: '(555) 123-4000' };
+  for (const search of ['maria leon', '555123-4000', '(555) 123']) {
+    const result = analytics.buildAnalytics({ ...snapshot, scans: [scan] }, analytics.parseAnalyticsFilters({ search }), 'es');
+    assert.equal(result.kpis.total_scans, 1);
+  }
+});

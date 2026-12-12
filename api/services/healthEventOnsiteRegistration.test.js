@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { currentDay, openToday, validateBooking, checkBookings } = require('./healthEventOnsiteRegistration');
+const { currentDay, openToday, validateBooking, checkBookings, book, options } = require('./healthEventOnsiteRegistration');
 
 const today = '2026-12-06';
 const now = today + ' 09:30:00';
@@ -15,11 +15,51 @@ test('onsite intake requires one stable selection or valid, explicitly consented
   assert.doesNotThrow(() => validateBooking({ slot_id: 5, registration_id: 100 }));
   assert.doesNotThrow(() => validateBooking({ slot_id: 5, user_id: 100, identity }));
   assert.doesNotThrow(() => validateBooking({ slot_id: 5, account, identity }));
+  assert.doesNotThrow(() => validateBooking({ without_appointment: true, account, identity }));
+  assert.throws(() => validateBooking({ without_appointment: true, slot_id: 5, account, identity }), { code: 'INVALID_DATA' });
+  assert.throws(() => validateBooking({ without_appointment: true, account, identity, medical_service: 'flu_shot' }), { code: 'INVALID_DATA' });
+  assert.throws(() => validateBooking({ without_appointment: 'true', account, identity }), { code: 'INVALID_DATA' });
   assert.throws(() => validateBooking({ slot_id: 5, user_id: 100, identity, account }), { code: 'INVALID_DATA' });
   assert.throws(() => validateBooking({ slot_id: 5, account }), { code: 'INVALID_NAME_CHARACTERS' });
   assert.throws(() => validateBooking({ slot_id: 5, user_id: 100, identity: { ...identity, dateOfBirth: '1980-02-30' } }), { code: 'INVALID_DATE_OF_BIRTH' });
   assert.throws(() => validateBooking({ slot_id: 5, account: { ...account, legal_consent: 'true' }, identity }), { code: 'LEGAL_CONSENT_REQUIRED' });
   assert.throws(() => validateBooking({ slot_id: 5, account: { ...account, phone: '1234' }, identity }), { code: 'INVALID_PHONE' });
+});
+
+test('assisted walk-ins require a fresh no-vacancy decision, unpaused intake and explicit reactivation', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-06T17:30:00Z') });
+  const event = { id: 1, start_date: today, end_date: today, timezone: 'America/Los_Angeles', enabled: 'Y', beneficiary_registration_paused: 'Y' };
+  const actor = { role: 'opsmanager', id: 2 };
+  const input = { registration_id: 3, without_appointment: true };
+  let slots = [], days = [], reactivated = false;
+  const db = {
+    getConnection: async () => db, beginTransaction() {}, rollback() {}, release() {}, commit() {},
+    async query(sql, params) {
+      if (sql.includes('JOIN role r')) return [[{ id: 2 }]];
+      if (sql.includes('FROM health_event WHERE')) return [[event]];
+      if (sql.includes('FROM health_event_slot s')) return [slots];
+      if (sql.includes('SELECT user_id FROM health_event_registration')) return [[{ user_id: 4 }]];
+      if (sql.includes('FROM user WHERE id')) return [[{ id: 4 }]];
+      if (sql.includes('SELECT id, status FROM health_event_registration')) return [[{ id: 3, status: 'cancelled' }]];
+      if (sql.includes('UPDATE health_event_registration SET')) { reactivated = true; return [{}]; }
+      if (sql.includes('INSERT INTO health_event_registration_date')) { days.push(params[1]); return [{}]; }
+      assert.fail(sql);
+    }
+  };
+  assert.equal((await options(db, actor, event.id)).allow_walkin, false);
+  await assert.rejects(book(db, actor, event.id, input), { code: 'SLOT_NOT_FOUND' });
+  event.beneficiary_registration_paused = 'N';
+  assert.equal((await options(db, actor, event.id)).allow_walkin, true);
+  slots = [{ ...slot, capacity: 1, booked: 0 }];
+  await assert.rejects(book(db, actor, event.id, input), { code: 'SLOT_NOT_FOUND' });
+  slots[0].booked = 1;
+  await assert.rejects(book(db, actor, event.id, input), { code: 'REACTIVATION_REQUIRED' });
+  assert.equal(reactivated, false);
+  const result = await book(db, actor, event.id, { ...input, confirm_reactivate: true });
+  assert.deepEqual(days, [today]);
+  assert.equal(reactivated, true);
+  assert.equal(result.appointment_id, null);
+  assert.equal(result.registration_id, input.registration_id);
 });
 
 test('onsite appointment times remain bookable on the active local day until the slot ends', () => {

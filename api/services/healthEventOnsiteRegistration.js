@@ -42,7 +42,7 @@ function openToday(slot, now) {
   return slot && slot.slot_date === now.slice(0, 10) && slot.end_time > now.slice(11);
 }
 
-async function deskEvent(db, actor, eventId, lock = false) {
+async function deskEvent(db, actor, eventId, lock = false, standId = null) {
   // The outer route checks desk access. Check the current database role as well.
   // On POST these shared locks keep revocation/desk changes ordered with booking.
   const share = lock ? ' LOCK IN SHARE MODE' : '';
@@ -55,21 +55,38 @@ async function deskEvent(db, actor, eventId, lock = false) {
         AND r.registration_role = 'volunteer' AND r.status = 'registered'
       JOIN health_event_volunteer_assignment va ON va.user_id = u.id AND va.health_event_id = r.health_event_id AND va.ended_at IS NULL
       JOIN health_event_stand st ON st.id = va.stand_id AND st.health_event_id = r.health_event_id AND st.enabled = 'Y' AND st.is_entry = 'Y'
-      WHERE u.id = ? AND u.enabled = 'Y' AND u.deleted = 'N' AND roles.name = 'eventvolunteer' LIMIT 1${share}`, [eventId, actor.id]);
+      WHERE u.id = ? AND u.enabled = 'Y' AND u.deleted = 'N' AND roles.name = 'eventvolunteer'
+      ${standId == null ? '' : 'AND st.id = ?'} LIMIT 1${share}`, standId == null ? [eventId, actor.id] : [eventId, actor.id, standId]);
     allowed = Boolean(desk);
   }
   if (!allowed) throw new OnsiteError('FORBIDDEN', 403);
-  const [[event]] = await db.query(`SELECT id, enabled, location_id, start_date, end_date, timezone FROM health_event WHERE id = ?${share}`, [eventId]);
+  const [[event]] = await db.query(`SELECT id, enabled, location_id, start_date, end_date, timezone, beneficiary_registration_paused
+    FROM health_event WHERE id = ?${share}`, [eventId]);
   if (!event) throw new OnsiteError('EVENT_NOT_FOUND', 404);
   currentDay(event, nowInTimezone(event.timezone));
   return event;
 }
 
-async function options(db, actor, eventId) {
-  const event = await deskEvent(db, actor, eventId);
-  const slots = await fetchSlotsWithBooked(db, eventId, true);
+// The directory can identify an existing participant without a phone or QR.
+// Recheck the exact stand and the operator's assignment under the scan transaction.
+async function lockEntryDesk(db, actor, eventId, standId) {
+  if (!validId(standId)) throw new OnsiteError('INVALID_DATA', 400);
+  const event = await deskEvent(db, actor, eventId, true, standId);
+  const [[stand]] = await db.query(`SELECT id FROM health_event_stand WHERE health_event_id = ? AND id = ?
+    AND enabled = 'Y' AND is_entry = 'Y' AND is_exit = 'N' LOCK IN SHARE MODE`, [eventId, standId]);
+  if (!stand) throw new OnsiteError('FORBIDDEN', 403);
+  return event;
+}
+
+async function todayOptions(db, event) {
+  const all = await fetchSlotsWithBooked(db, event.id, true);
   const now = nowInTimezone(event.timezone);
-  return { day: currentDay(event, now), slots: slots.filter(s => openToday(s, now) && (s.capacity == null || s.booked < s.capacity)) };
+  const slots = all.filter(s => openToday(s, now) && (s.capacity == null || s.booked < s.capacity));
+  return { day: currentDay(event, now), slots, allow_walkin: event.beneficiary_registration_paused !== 'Y' && !slots.length };
+}
+
+async function options(db, actor, eventId) {
+  return todayOptions(db, await deskEvent(db, actor, eventId));
 }
 
 const accountFields = `u.id AS user_id, u.firstname, u.lastname, u.username, u.phone,
@@ -112,7 +129,9 @@ async function lookup(db, actor, eventId, identity) {
 }
 
 function validateBooking(input) {
-  if (!input || !validId(input.slot_id)) throw new OnsiteError('INVALID_DATA', 400);
+  if (!input || (input.without_appointment === true
+    ? input.slot_id != null || input.medical_service != null
+    : !validId(input.slot_id))) throw new OnsiteError('INVALID_DATA', 400);
   const selectors = [input.registration_id, input.user_id, input.account].filter(v => v != null);
   if (selectors.length !== 1) throw new OnsiteError('INVALID_DATA', 400);
   if (input.registration_id != null) {
@@ -209,8 +228,20 @@ async function book(pool, actor, eventId, input, createHealthEventUser) {
     if (input.account || input.user_id) identityLock = await lockParticipantIdentity(db, input.identity);
     await db.beginTransaction();
     const event = await deskEvent(db, actor, eventId, true);
+    // An explicit walk-in follows the same intake gate as a phone or QR entry.
+    // Never downgrade a failed appointment to a walk-in without confirmation.
+    const walkin = input.without_appointment === true ? await todayOptions(db, event) : null;
+    if (walkin && !walkin.allow_walkin) throw new OnsiteError('SLOT_NOT_FOUND');
     const { userId, credentials } = await resolveUser(db, event, input, createHealthEventUser);
     const registrationId = await registrationForBooking(db, eventId, userId, input);
+    if (walkin) {
+      if (currentDay(event, nowInTimezone(event.timezone)) !== walkin.day) throw new OnsiteError('SLOT_NOT_FOUND');
+      await db.query(`INSERT INTO health_event_registration_date (registration_id,event_date) VALUES (?,?)
+        ON DUPLICATE KEY UPDATE event_date = ?`, [registrationId, walkin.day, walkin.day]);
+      await db.commit();
+      return { registration_id: registrationId, user_id: userId, appointment_id: null, slot_id: null,
+        already_booked: false, credentials };
+    }
     const [[slot]] = await db.query(`SELECT s.id, s.service_key, s.capacity, DATE_FORMAT(s.slot_date,'%Y-%m-%d') AS slot_date,
       TIME_FORMAT(s.start_time,'%H:%i:%s') AS start_time, TIME_FORMAT(s.end_time,'%H:%i:%s') AS end_time,
       ${medicalServiceRequiredSql} AS requires_medical_service
@@ -249,4 +280,4 @@ async function book(pool, actor, eventId, input, createHealthEventUser) {
   }
 }
 
-module.exports = { options, lookup, book, OnsiteError, currentDay, openToday, validateBooking, checkBookings };
+module.exports = { options, lookup, book, lockEntryDesk, OnsiteError, currentDay, openToday, validateBooking, checkBookings };

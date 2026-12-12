@@ -22,24 +22,34 @@
     dd, ul { margin: .1rem 0; }
     ul { padding-left: 1.25rem; }
     dt, dd, h2, footer { overflow-wrap: anywhere; }
-    button { cursor: pointer; border: 1px solid #486c70; border-radius: .55rem; padding: .65rem 1rem; font: inherit; font-weight: 600; color: #214f56; background: white; }
+    button { cursor: pointer; border: 1px solid #486c70; border-radius: 1.5rem; padding: .65rem 1rem; font: inherit; font-weight: 600; color: #214f56; background: white; min-height: 46px; }
     button:focus-visible, a:focus-visible { outline: 3px solid #006a83; outline-offset: 3px; }
     button:disabled { cursor: wait; opacity: .65; }
     header button { border: 0; background: transparent; padding: .5rem; text-decoration: underline; }
     #question { padding: 1rem; background: #fdf4f7; border-radius: .7rem; }
     #question button { margin: .25rem .25rem 0 0; }
-    #confirm { background: #a82457; border-color: #a82457; color: white; }
-    #actions { margin-top: 1.5rem; }
+    #confirm, #save-appointment, .change-time { background: #bc164f; border-color: #bc164f; color: white; }
+    #actions { margin-top: 2rem; }
+    #cancel { color: #9f1242; border: 0; text-decoration: underline; text-underline-offset: 3px; }
+    #arrival, #selection { padding: .8rem 1rem; background: #d1f8f8; color: #08596c; border-radius: .75rem; }
     #slot-list { list-style: none; padding: 0; }
     #slot-list li { border-bottom: 1px solid #dce9e9; padding: .7rem 0; }
-    #slot-list p { margin: 0; }
+    #slot-list p { margin: 0; overflow-wrap: anywhere; }
     .slot-actions { display: flex; flex-wrap: wrap; gap: .5rem; margin: .65rem 0 .2rem; }
     #editor { padding: 1rem; margin-top: .65rem; background: #f2f9f9; border-radius: .7rem; }
     #editor label { display: block; font-weight: 650; }
-    #editor select { width: 100%; min-height: 2.8rem; margin: .25rem 0; padding: .35rem; font: inherit; background: white; color: inherit; }
+    #editor select { width: 100%; min-height: 3rem; margin: .25rem 0; padding: .35rem; font: inherit; background: white; color: inherit; border: 1px solid #486c70; border-radius: .5rem; }
     #editor select:focus-visible { outline: 3px solid #006a83; outline-offset: 3px; }
-    #save-appointment { background: #205962; color: white; }
     #editor p { margin-bottom: .5rem; }
+    #new-slot { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 11rem), 1fr)); gap: .5rem; margin: .8rem 0; }
+    #new-slot button { border-radius: .65rem; padding-inline: .35rem; }
+    #new-slot button[aria-pressed=true] { color: white; background: #086579; border-color: #086579; }
+    @media (max-width: 30rem) { .slot-actions button { width: 100%; } }
+    @media (prefers-reduced-motion: no-preference) {
+      button { transition: background-color .16s ease, color .16s ease; }
+      #editor, #selection, #question { animation: show .18s ease-out; }
+      @keyframes show { from { opacity: 0; transform: translateY(4px); } }
+    }
     #register-again { display: inline-block; margin-top: .6rem; font-weight: 650; }
     footer { border-top: 1px solid #dce9e9; margin-top: 1.75rem; padding-top: 1rem; font-size: .9rem; }
     a { color: #175d6b; }
@@ -56,6 +66,7 @@
       <section id="details" hidden>
         <h2 id="event"></h2>
         <dl id="facts"></dl>
+        <p id="arrival" hidden></p>
         <a id="register-again" hidden></a>
         <section id="slots" hidden>
           <h3 id="slots-title" tabindex="-1"></h3>
@@ -65,9 +76,12 @@
             <p id="current-appointment"></p>
             <p id="cancel-note" hidden></p>
             <div id="picker" hidden>
-              <label for="new-slot" id="picker-label"></label>
-              <select id="new-slot"></select>
+              <label for="new-day" id="picker-label"></label>
+              <select id="new-day"></select>
+              <div id="new-slot" role="group" aria-labelledby="picker-label"></div>
+              <p id="selection" role="status" hidden></p>
               <p id="no-slots" hidden></p>
+              <button id="refresh" type="button"></button>
             </div>
             <div class="slot-actions">
               <button id="save-appointment" type="button"></button>
@@ -99,7 +113,7 @@
       const copy = {
         en: {
           title: 'Your reservation', loading: 'Loading your reservation…', active: 'Your registration is confirmed.',
-          closed: 'Your registration is confirmed. Contact the clinic if you need to make a change.',
+          closed: 'Your registration is confirmed. For changes after check-in, ask at the entrance or contact the clinic.',
           cancelled: 'Your reservation has been cancelled.', invalid: 'Open your reservation from Health events in your Bienestar account or use the link in your latest confirmation email.', account: 'Go to my Bienestar account',
           failed: 'We could not check the current status of your reservation.', retry: 'Check again', busy: 'Cancelling your reservation…',
           participant: 'Participant', dates: 'Dates', address: 'Location', slots: 'Your appointments', timezone: 'Clinic time zone',
@@ -108,14 +122,16 @@
           booked: 'Booked', cancelledSlot: 'Cancelled', reschedule: 'Reschedule appointment', rebook: 'Book again', cancelSlot: 'Cancel appointment',
           rescheduleTitle: 'Choose a new appointment', rebookTitle: 'Book this appointment again', cancelTitle: 'Cancel this appointment?',
           cancelNote: 'Your event registration and any other appointments will stay active.', choose: 'Available dates and times', select: 'Choose a date and time',
-          none: 'There are no available times for this service.', save: 'Confirm new appointment', confirmSlotCancel: 'Yes, cancel this appointment', back: 'Go back',
+          none: 'No other times are available. You can try again later or ask at the entrance.', save: 'Confirm new appointment', confirmSlotCancel: 'Yes, cancel this appointment', back: 'Go back',
+          arrival: 'You are registered without a booked appointment. At the clinic, ask at the entrance about available times.',
+          selection: 'New time', refresh: 'Check times again', original: 'Your current appointment stays booked until you confirm a new time.',
           saving: 'Updating your appointment…', moved: 'Your appointment has been rescheduled.', rebooked: 'Your appointment is booked.',
           removed: 'Your appointment has been cancelled. Your event registration is still active.',
           conflict: 'Availability or your reservation has changed. Review the latest details below.', changeFailed: 'We could not confirm the change. Review your current reservation below.'
         },
         es: {
           title: 'Tu reserva', loading: 'Cargando tu reserva…', active: 'Tu inscripción está confirmada.',
-          closed: 'Tu inscripción está confirmada. Si necesitas hacer un cambio, comunícate con la clínica.',
+          closed: 'Tu inscripción está confirmada. Para hacer cambios después de registrar tu llegada, pregunta en la entrada o contacta a la clínica.',
           cancelled: 'Tu reserva está cancelada.', invalid: 'Abre tu reserva desde Eventos de salud en tu cuenta de Bienestar o usa el enlace de tu correo de confirmación más reciente.', account: 'Ir a mi cuenta de Bienestar',
           failed: 'No pudimos comprobar el estado actual de tu reserva.', retry: 'Volver a consultar', busy: 'Cancelando tu reserva…',
           participant: 'Participante', dates: 'Fechas', address: 'Lugar', slots: 'Tus turnos', timezone: 'Zona horaria de la clínica',
@@ -124,7 +140,9 @@
           booked: 'Reservado', cancelledSlot: 'Cancelado', reschedule: 'Reprogramar turno', rebook: 'Volver a reservar', cancelSlot: 'Cancelar turno',
           rescheduleTitle: 'Elige un nuevo turno', rebookTitle: 'Volver a reservar este turno', cancelTitle: '¿Quieres cancelar este turno?',
           cancelNote: 'Tu inscripción al evento y tus demás turnos seguirán activos.', choose: 'Fechas y horarios disponibles', select: 'Elige una fecha y hora',
-          none: 'No hay horarios disponibles para este servicio.', save: 'Confirmar nuevo turno', confirmSlotCancel: 'Sí, cancelar este turno', back: 'Volver',
+          none: 'No hay otros horarios disponibles. Vuelve a consultar más tarde o pregunta en la entrada.', save: 'Confirmar nuevo turno', confirmSlotCancel: 'Sí, cancelar este turno', back: 'Volver',
+          arrival: 'Estás inscrito sin un turno reservado. Al llegar a la clínica, pregunta en la entrada si quedan lugares.',
+          selection: 'Nuevo horario', refresh: 'Volver a consultar horarios', original: 'Tu turno actual se conserva hasta que confirmes el nuevo horario.',
           saving: 'Actualizando tu turno…', moved: 'Se reprogramó tu turno.', rebooked: 'Tu turno está reservado.',
           removed: 'Se canceló tu turno. Tu inscripción al evento sigue activa.',
           conflict: 'Cambió la disponibilidad o tu reserva. Revisa los datos actualizados a continuación.', changeFailed: 'No pudimos confirmar el cambio. Revisa el estado actual de tu reserva.'
@@ -154,9 +172,11 @@
         detail.textContent = value;
         el('facts').append(term, detail);
       }
+      function timeRange(slot) {
+        return [formatTime(slot.start_time), formatTime(slot.end_time)].filter(Boolean).join(' – ');
+      }
       function slotSchedule(slot) {
-        const time = [formatTime(slot.start_time), formatTime(slot.end_time)].filter(Boolean).join(' – ');
-        return [formatDate(slot.slot_date), time].filter(Boolean).join(' · ');
+        return [formatDate(slot.slot_date), timeRange(slot)].filter(Boolean).join(' · ');
       }
       function appointmentLabel(appointment) {
         const t = copy[lang];
@@ -178,11 +198,12 @@
         const button = document.createElement('button');
         button.type = 'button';
         button.id = 'appointment-' + action + '-' + appointment.id;
+        if (action !== 'cancel') button.className = 'change-time';
         button.textContent = text;
         button.setAttribute('aria-label', text + ' · ' + label);
         button.disabled = busy;
         button.onclick = () => {
-          editor = { action, appointment, slotId: '', opener: button.id };
+          editor = { action, appointment, slotId: null, day: '', opener: button.id };
           asking = false;
           notice = '';
           render();
@@ -219,24 +240,53 @@
         const cancelling = action === 'cancel';
         el('edit-title').textContent = cancelling ? t.cancelTitle : action === 'rebook' ? t.rebookTitle : t.rescheduleTitle;
         el('current-appointment').textContent = appointmentLabel(appointment);
-        el('cancel-note').hidden = !cancelling;
-        el('cancel-note').textContent = t.cancelNote;
+        el('cancel-note').hidden = action === 'rebook';
+        el('cancel-note').textContent = cancelling ? t.cancelNote : t.original;
         el('picker').hidden = cancelling;
         if (!cancelling) {
           const options = availableSlots(appointment);
-          const select = el('new-slot');
-          select.replaceChildren(new Option(t.select, ''));
-          for (const slot of options) select.append(new Option(slotSchedule(slot), String(slot.id)));
-          select.value = editor.slotId;
-          select.disabled = busy || !options.length;
+          const days = [...new Set(options.map(slot => slot.slot_date))];
+          const select = el('new-day');
+          if (!days.includes(editor.day)) editor.day = days.includes(appointment.slot_date) ? appointment.slot_date : days[0];
+          select.replaceChildren(...days.map(day => new Option(formatDate(day), day)));
+          select.value = editor.day || '';
+          select.hidden = !days.length;
+          select.disabled = busy;
           el('picker-label').textContent = t.choose;
+          const times = el('new-slot');
+          times.replaceChildren();
+          for (const slot of options.filter(option => option.slot_date === editor.day)) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = timeRange(slot);
+            button.setAttribute('aria-pressed', String(editor.slotId === slot.id));
+            button.disabled = busy;
+            button.onclick = () => {
+              if (busy || !editor) return;
+              editor.slotId = slot.id;
+              for (const option of times.children) option.setAttribute('aria-pressed', String(option === button));
+              showSelection(slot);
+              el('save-appointment').disabled = false;
+            };
+            times.append(button);
+          }
+          showSelection(options.find(slot => slot.id === editor.slotId));
           el('no-slots').textContent = t.none;
           el('no-slots').hidden = options.length > 0;
+          el('refresh').textContent = t.refresh;
+          el('refresh').hidden = options.length > 0;
+          el('refresh').disabled = busy;
+          el('save-appointment').hidden = !options.length;
         }
+        if (cancelling) el('save-appointment').hidden = false;
         el('save-appointment').textContent = cancelling ? t.confirmSlotCancel : t.save;
         el('save-appointment').disabled = busy || (!cancelling && !editor.slotId);
         el('close-editor').textContent = t.back;
         el('close-editor').disabled = busy;
+      }
+      function showSelection(slot) {
+        el('selection').hidden = !slot;
+        el('selection').textContent = slot ? copy[lang].selection + ' · ' + slotSchedule(slot) : '';
       }
       function render() {
         const t = copy[lang];
@@ -274,6 +324,8 @@
         addFact(t.dates, [...new Set(days.filter(Boolean))].map(formatDate).join(dates.length ? ' · ' : ' – '));
         addFact(t.address, event.address);
         addFact(t.timezone, appointments.length ? event.timezone : '');
+        el('arrival').hidden = state !== 'active' || appointments.some(slot => slot.status === 'booked');
+        el('arrival').textContent = t.arrival;
         el('slots-title').textContent = t.slots;
         el('slots').hidden = !appointments.length || state === 'cancelled';
         renderAppointments(appointments);
@@ -325,10 +377,12 @@
       }
       el('language').onclick = () => { lang = lang === 'es' ? 'en' : 'es'; render(); };
       el('retry').onclick = () => request('view');
-      el('new-slot').onchange = () => {
+      el('refresh').onclick = () => request('view');
+      el('new-day').onchange = () => {
         if (!editor || busy) return;
-        editor.slotId = el('new-slot').value;
-        el('save-appointment').disabled = !editor.slotId;
+        editor.slotId = null;
+        editor.day = el('new-day').value;
+        renderAppointments(reservation.appointments);
       };
       el('close-editor').onclick = () => {
         if (!editor || busy) return;

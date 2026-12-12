@@ -114,12 +114,16 @@ function parseAnalyticsFilters(query = {}) {
   };
 }
 
-function matchesSearch(scan, needle) {
+function searchText(value) {
+  return String(value || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+}
+
+function matchesSearch(scan, needle, phoneDigits) {
   return (
-    (scan.person_name || '').toLowerCase().includes(needle) ||
-    (scan.person_email || '').toLowerCase().includes(needle) ||
-    (scan.person_phone || '').includes(needle) ||
-    (scan.volunteer_name || '').toLowerCase().includes(needle)
+    searchText(scan.person_name).includes(needle) ||
+    searchText(scan.person_email).includes(needle) ||
+    (phoneDigits && String(scan.person_phone || '').replace(/\D/g, '').includes(phoneDigits)) ||
+    searchText(scan.volunteer_name).includes(needle)
   );
 }
 
@@ -131,7 +135,8 @@ function filterScans(scans, filters) {
   // Resource Table works that way), so it cannot be a plain id comparison.
   const serviceSet = new Set(filters.service_ids.filter(id => id !== 'none'));
   const allowNoService = filters.service_ids.includes('none');
-  const needle = filters.search.toLowerCase();
+  const needle = searchText(filters.search);
+  const phoneDigits = /^[+()\d.\s-]+$/.test(needle) && needle.replace(/\D/g, '');
 
   return scans.filter(scan => {
     if (filters.from && scan.day < filters.from) return false;
@@ -146,7 +151,7 @@ function filterScans(scans, filters) {
     if (volunteerSet.size && !volunteerSet.has(scan.volunteer_user_id)) return false;
     if (filters.scan_type && scan.scan_type !== filters.scan_type) return false;
     if (sourceSet.size && !sourceSet.has(scan.source || '')) return false;
-    if (needle && !matchesSearch(scan, needle)) return false;
+    if (needle && !matchesSearch(scan, needle, phoneDigits)) return false;
     return true;
   });
 }
@@ -978,6 +983,10 @@ function buildAnalytics(snapshot, filters, lang) {
     const firstDay = firstDayByUser.get(scan.user_id);
     if (!firstDay || scan.day < firstDay) firstDayByUser.set(scan.user_id, scan.day);
   }
+  // A scan at another desk (or outside the selected hours) is still attendance.
+  // Do not classify people as absent or cancelled from only a subset of scans.
+  const partial = Boolean(filters.time_from || filters.time_to || filters.stand_ids.length ||
+    filters.service_ids.length || filters.volunteer_ids.length || filters.scan_type || filters.sources.length || filters.search);
   const attendance_by_day = dailySummary.map(({ day }) => {
     const signedUp = signedUpByDay.get(day) || new Set();
     const attended = attendedByDay.get(day) || new Set();
@@ -1002,9 +1011,9 @@ function buildAnalytics(snapshot, filters, lang) {
       first_time_that_day: newPeople,
       signed_up_and_attended: matched,
       walk_in_or_other_day: attended.size - matched,
-      cancelled,
-      no_show: noShow,
-      show_rate: expectedAfterCancellations
+      cancelled: partial ? null : cancelled,
+      no_show: partial ? null : noShow,
+      show_rate: !partial && expectedAfterCancellations
         ? Math.round((matched / expectedAfterCancellations) * 1000) / 10
         : null
     };
@@ -1151,14 +1160,15 @@ function describeFilters(snapshot, filters, lang) {
     .join(', ');
 
   const parts = [];
-  if (filters.from) parts.push(`${label(lang, 'from', 'desde')} ${filters.from}`);
-  if (filters.to) parts.push(`${label(lang, 'to', 'hasta')} ${filters.to}`);
+  if (filters.from && filters.from === filters.to) parts.push(filters.from);
+  else if (filters.from) parts.push(`${label(lang, 'from', 'desde')} ${filters.from}`);
+  if (filters.to && filters.to !== filters.from) parts.push(`${label(lang, 'to', 'hasta')} ${filters.to}`);
   if (filters.time_from) parts.push(`${label(lang, 'from', 'desde')} ${filters.time_from}`);
   if (filters.time_to) parts.push(`${label(lang, 'until', 'hasta')} ${filters.time_to}`);
   if (filters.stand_ids.length) parts.push(`${label(lang, 'stands', 'puestos')}: ${names(filters.stand_ids, standNames)}`);
   if (filters.service_ids.length) parts.push(`${label(lang, 'services', 'servicios')}: ${names(filters.service_ids, serviceNames)}`);
   if (filters.volunteer_ids.length) parts.push(`${label(lang, 'volunteers', 'voluntarios')}: ${names(filters.volunteer_ids, volunteerNames)}`);
-  if (filters.scan_type) parts.push(`${label(lang, 'type', 'tipo')}: ${filters.scan_type}`);
+  if (filters.scan_type) parts.push(`${label(lang, 'type', 'tipo')}: ${filters.scan_type === 'checkin' ? label(lang, 'Check-in', 'Entrada') : label(lang, 'Check-out', 'Salida')}`);
   if (filters.sources.length) parts.push(`${label(lang, 'source', 'origen')}: ${filters.sources.join(', ')}`);
   if (filters.search) parts.push(`${label(lang, 'search', 'búsqueda')}: ${filters.search}`);
   if (filters.only_attendees) parts.push(label(lang, 'attendees only', 'solo quienes asistieron'));
@@ -1216,7 +1226,7 @@ function buildAttendanceTable(analytics, lang) {
     return [
       row.day, row.signed_up, row.attended, row.signed_up_and_attended,
       row.show_rate == null ? '' : row.show_rate,
-      row.no_show, row.cancelled, row.walk_in_or_other_day, row.first_time_that_day,
+      row.no_show ?? '', row.cancelled ?? '', row.walk_in_or_other_day, row.first_time_that_day,
       daily.registrations_created, daily.preregistered_attendees, daily.entry_checkin_people, daily.scans,
       daily.reported_walkins ?? '', daily.arrival_unknown ?? ''
     ];
