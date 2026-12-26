@@ -1,5 +1,5 @@
-// const mysql = require('mysql');
 const mysql = require('mysql2');
+const { databaseTransport } = require('./databaseTransport');
 
 function boundedPoolInteger(value, fallback, maximum) {
   const parsed = Number(value);
@@ -21,6 +21,7 @@ const queueLimit = boundedPoolInteger(process.env.DB_POOL_QUEUE_LIMIT, 100, 1000
 // });
 
 const mysqlConnection = mysql.createPool({
+  ...databaseTransport(process.env.DB_HOST),
   connectionLimit,
   maxIdle: Math.min(connectionLimit, 5),
   idleTimeout: 60000,

@@ -4,8 +4,6 @@ const { randomUUID } = require('node:crypto');
 const { buildReservationUrl, includesReservationLinks, readReservationSchedule } = require('./healthEventReservation');
 const { normalizeParticipantEmail } = require('../utils/participantEmailAddress');
 
-const DEFAULT_HEALTH_PASSWORD = 'bienestar';
-
 async function deliverConfirmation(db, send, job) {
   const [[row]] = await db.query(
     `SELECT r.id, r.reservation_version, r.contact_email, u.firstname, u.username, u.reset_password, lang.code AS preferred_language,
@@ -26,7 +24,7 @@ async function deliverConfirmation(db, send, job) {
     startTime: row.start_time, endTime: row.end_time, eventStartDate: row.start_date, eventEndDate: row.end_date,
     ...schedule, manageUrl: includesReservationLinks(row) ? buildReservationUrl(row, language) : null,
     messageId: '<health-event-confirmation-' + row.id + '-' + row.reservation_version + '@bienestarcommunity.org>',
-    credentials: job.include_default_login && row.reset_password === 'Y' ? { username: row.username, password: DEFAULT_HEALTH_PASSWORD } : null
+    credentials: job.include_default_login && row.reset_password === 'Y' ? { username: row.username } : null
   });
   return 'sent';
 }
@@ -59,4 +57,4 @@ async function processDueConfirmations(db, send, logger) {
   }
 }
 
-module.exports = { DEFAULT_HEALTH_PASSWORD, processDueConfirmations };
+module.exports = { processDueConfirmations };

@@ -7,7 +7,7 @@ const path = require('node:path');
 const { fork } = require('node:child_process');
 const axios = require('axios');
 const { observeProvider } = require('./chatbotProviderUsage');
-const cheerio = require('cheerio');
+const { extractHtml, plain } = require('./chatbotHtml');
 const { healthFairContext, publishedOrganizationSources } = require('./chatbotPublicListings');
 const ipaddr = require('ipaddr.js');
 const { MAX_TOTAL_CHUNKS, MAX_SOURCE_CHUNKS } = require('./chatbotLimits');
@@ -20,45 +20,6 @@ const MAX_BYTES = 10 * 1024 * 1024;
 const MAX_TEXT = 1000000;
 const EMBEDDING_MODEL = 'gemini-embedding-001';
 function fail(code, status = 400) { return Object.assign(new Error(code), { code, status }); }
-function cleanWhitespace(text) {
-  return text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g, '').replace(/[ \t]+/g, ' ').replace(/ *\n\s*/g, '\n').trim();
-}
-function plain(value) {
-  const raw = String(value || '');
-  if (!/[<&]/.test(raw)) return cleanWhitespace(raw);
-  const $ = cheerio.load(raw);
-  const disclosurePanels = new Set();
-  $('button[aria-expanded][aria-controls],[role="button"][aria-expanded][aria-controls]').each((_, el) => {
-    if ($(el).closest('[hidden],[aria-hidden="true"],nav,footer,form,template').length) return;
-    for (const id of $(el).attr('aria-controls').trim().split(/\s+/)) if (id) disclosurePanels.add(id);
-  });
-  // Collapsed answers that a visible button can open belong to the public page.
-  $('[id][hidden],[id][aria-hidden="true"]').each((_, el) => {
-    if (disclosurePanels.has(el.attribs.id)) $(el).removeAttr('hidden').removeAttr('aria-hidden');
-  });
-  $('head,script,style,noscript,iframe,svg,nav,footer,form,template,[hidden],[aria-hidden="true"]').remove();
-  $('header').filter((_, el) => !$(el).parents('main,article,section,[role="main"]').length).remove();
-  $('br').replaceWith('\n');
-  $('p,div,li,h1,h2,h3,h4,h5,h6,section,article,summary,details,dt,dd,blockquote,figcaption,button[aria-expanded]').before('\n').after('\n');
-  // Repeat simple column headings with each record so a retrieved row remains
-  // meaningful when its table spans multiple search fragments.
-  $('table').get().reverse().forEach(table => {
-    const rows = $(table).find('tr').filter((_, row) => $(row).closest('table')[0] === table).get();
-    const first = $(rows[0]).children('th,td');
-    const headings = first.length && first.filter('th').length === first.length &&
-      !$(table).find('[colspan],[rowspan]').length ? first.map((_, el) => $(el).text().replace(/\s+/g, ' ').trim()).get() : [];
-    for (const [index, row] of rows.entries()) {
-      const cells = $(row).children('td,th');
-      const values = cells.map((i, el) => {
-        const cell = $(el).text().replace(/\s+/g, ' ').trim();
-        const heading = index && headings.length === cells.length && headings[i];
-        return heading && heading.length <= 100 ? heading + ': ' + cell : cell;
-      }).get();
-      $(row).replaceWith($('<div>').text('\n' + values.join(' | ') + '\n'));
-    }
-  });
-  return cleanWhitespace($.root().text());
-}
 function publicAddress(address) {
   try {
     let ip = ipaddr.parse(address);
@@ -210,10 +171,7 @@ async function ingestSource({ file, url, title }, { env = process.env, fetcher =
   if (type === 'application/pdf') { const pdf = await extractPdf(buffer); text = pdf.text; pages = pdf.pages; }
   else if (type === 'text/plain') text = uploadKind === 'text' ? uploadedText(buffer) : buffer.toString('utf8');
   else {
-    const $ = cheerio.load(buffer.toString('utf8'));
-    detectedTitle = $('h1').first().text() || $('title').text();
-    const main = $('main,[role="main"]').filter((_, el) => !$(el).parents('main,[role="main"]').length);
-    text = plain(main.length ? main.map((_, el) => $.html(el)).get().join('\n') : $.html());
+    ({ text, title: detectedTitle } = extractHtml(buffer.toString('utf8')));
   }
   text = String(text || '').trim();
   if (text.length < (uploadKind === 'text' ? 1 : 80)) throw fail('chatbot_source_no_text');

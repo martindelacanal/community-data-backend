@@ -3,7 +3,7 @@
  * develop database, keeping exactly ONE as a test user. Also removes E2E test
  * artifacts (accounts with @test.local emails).
  *
- *  - Import-created users (password 'bienestarcommunity'): user row deleted ->
+ *  - Legacy import-created users: user row deleted ->
  *    all health-event data cascades (registration, dates, answers, appointments,
  *    scans, pins). Falls back to soft-delete if some non-cascading table
  *    references the user.
@@ -12,9 +12,11 @@
  *
  * Run:  PW='<password>' node scripts/cleanupDevBanningImports.js
  */
-const mysql = require('mysql2/promise');
+const mysql = require('./mysql');
 const bcrypt = require('bcryptjs');
 
+const legacyPassword = process.env.LEGACY_IMPORT_PASSWORD;
+if (!legacyPassword?.trim()) throw new Error('Set LEGACY_IMPORT_PASSWORD for this historical cleanup.');
 const password = process.env.PW;
 if (!password) {
   console.error('Usage: PW=<dev password> node scripts/cleanupDevBanningImports.js');
@@ -46,7 +48,7 @@ if (!password) {
   const importCreated = [];
   const matchedExisting = [];
   for (const row of rows) {
-    const createdByImport = await bcrypt.compare('bienestarcommunity', row.password || '');
+    const createdByImport = await bcrypt.compare(legacyPassword, row.password || '');
     if (createdByImport && !keeper) {
       keeper = row;
       continue;

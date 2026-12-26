@@ -19,7 +19,7 @@
  *
  * Run:  PW='<password>' node scripts/2026-07-29_healthEventFormAdjustments.js <host> <user> <database> [port]
  */
-const mysql = require('mysql2/promise');
+const mysql = require('./mysql');
 
 const [host, user, database, port = '3306'] = process.argv.slice(2);
 const password = process.env.PW;

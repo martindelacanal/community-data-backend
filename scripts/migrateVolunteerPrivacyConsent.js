@@ -2,7 +2,7 @@
 require('dotenv').config({ quiet: true });
 const fs = require('node:fs');
 const path = require('node:path');
-const mysql = require('mysql2/promise');
+const mysql = require('./mysql');
 (async () => {
   const connection = await mysql.createConnection({ host: process.env.DB_HOST, user: process.env.DB_USER,
     password: process.env.DB_PASSWORD, database: process.env.DB_DATABASE, port: process.env.DB_PORT });

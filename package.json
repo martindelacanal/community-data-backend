@@ -23,11 +23,12 @@
     "@aws-sdk/s3-request-presigner": "^3.405.0",
     "@mailchimp/mailchimp_marketing": "^3.0.80",
     "@simplewebauthn/server": "13.3.3",
-    "archiver": "^3.1.1",
+    "archiver": "^7.0.1",
     "archiver-zip-encrypted": "^2.0.0",
-    "axios": "^1.4.0",
+    "aws-ssl-profiles": "^1.1.2",
+    "axios": "^1.23.0",
     "bcryptjs": "^2.4.3",
-    "cheerio": "1.0.0",
+    "body-parser": "^1.20.9",
     "compression": "1.8.2",
     "cors": "^2.8.5",
     "csv-parse": "^7.0.3",
@@ -41,10 +42,10 @@
     "jszip": "^3.10.1",
     "moment-timezone": "^0.5.46",
     "multer": "^2.5.0",
-    "mysql": "^2.18.1",
-    "mysql2": "^3.19.1",
-    "node-schedule": "^2.1.1",
+    "mysql2": "^3.27.0",
+    "node-cron": "^4.6.2",
     "nodemailer": "^10.2.1",
+    "parse5": "^8.1.1",
     "pdf-parse": "2.4.5",
     "sharp": "^0.35.5",
     "uuid": "^11.1.1",
@@ -53,6 +54,9 @@
     "xlsx-js-style": "^1.2.0"
   },
   "engines": {
-    "node": "^22.23.4 || ^24.22.1"
+    "node": "^22.24.0 || ^24.24.0"
+  },
+  "overrides": {
+    "glob": "14.0.9"
   }
 }

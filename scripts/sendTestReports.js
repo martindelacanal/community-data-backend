@@ -10,6 +10,8 @@ if (process.argv.length !== 4 || process.argv[2] !== '--send' || !['weekly', 'mo
 }
 
 require('dotenv').config({ path: './.env' }); // Load environment variables
+const { reportPassword } = require('../api/email/reportPassword');
+const password = reportPassword();
 const mysqlConnection = require('../api/connection/connection.js');
 const email = require('../api/email/email.js');
 const moment = require('moment-timezone');
@@ -21,7 +23,6 @@ const { getNewRegistrationsExcel, getNewRegistrationsWithoutHealthInsuranceExcel
 async function testWeeklyReports() {
     try {
         console.log('Starting test for weekly reports...');
-        const password = 'bienestarcommunity'; // Consider moving to .env
         const customEmail = 'martin.delacanalerbetta@gmail.com'; // Consider moving to .env or config
 
         // Get current date in LA timezone
@@ -118,7 +119,6 @@ async function testWeeklyReports() {
 async function testMonthlyReports() {
     try {
         console.log('Starting test for monthly reports...');
-        const password = 'bienestarcommunity'; // Consider moving to .env
         const customEmail = 'martin.delacanalerbetta@gmail.com'; // Consider moving to .env or config
 
         const jobRunDate = moment.tz("2025-05-05", "America/Los_Angeles");

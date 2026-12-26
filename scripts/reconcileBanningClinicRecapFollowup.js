@@ -25,7 +25,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const mysql = require('mysql2/promise');
+const mysql = require('./mysql');
 
 const BACKEND_ROOT = path.resolve(__dirname, '..');
 const ENV_PATH = path.join(BACKEND_ROOT, '.env');

@@ -2,7 +2,7 @@
 
 /**
  * Backfill: marca reset_password='Y' a los usuarios de eventos de salud que
- * siguen usando la contraseña por defecto compartida ('bienestarcommunity'),
+ * siguen usando la contraseña compartida del import histórico,
  * para que el sistema les muestre el diálogo de cambio de contraseña en su
  * primer inicio de sesión (web y app nativa).
  *
@@ -17,10 +17,11 @@
  * ej. prod: PW='...' node scripts/backfillResetPasswordFlags.js database-1.coixqu0wibpz.us-west-1.rds.amazonaws.com admin db_community_data 3306
  */
 
-const mysql = require('mysql2/promise');
+const mysql = require('./mysql');
 const bcryptjs = require('bcryptjs');
 
-const DEFAULT_HEALTH_PASSWORD = 'bienestarcommunity';
+const legacyPassword = process.env.LEGACY_IMPORT_PASSWORD;
+if (!legacyPassword?.trim()) throw new Error('Set LEGACY_IMPORT_PASSWORD for this historical migration.');
 
 async function main() {
   const [host, user, database, port] = process.argv.slice(2);
@@ -45,7 +46,7 @@ async function main() {
     for (const row of rows) {
       let matches = false;
       try {
-        matches = await bcryptjs.compare(DEFAULT_HEALTH_PASSWORD, row.password);
+        matches = await bcryptjs.compare(legacyPassword, row.password);
       } catch (e) {
         matches = false;
       }

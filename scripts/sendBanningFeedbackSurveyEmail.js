@@ -208,7 +208,7 @@ async function sendOne(to) {
 }
 
 async function fetchRecipients(host, user, password, database, port) {
-  const mysql = require('mysql2/promise');
+  const mysql = require('./mysql');
   const c = await mysql.createConnection({ host, user, password, database, port: Number(port) });
   const [rows] = await c.query(
     `SELECT COALESCE(NULLIF(TRIM(r.contact_email), ''), NULLIF(TRIM(u.email), '')) AS email

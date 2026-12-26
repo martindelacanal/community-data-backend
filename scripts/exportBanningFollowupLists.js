@@ -25,7 +25,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const mysql = require('mysql2/promise');
+const mysql = require('./mysql');
 const XLSX = require('xlsx-js-style');
 
 const BACKEND_ROOT = path.resolve(__dirname, '..');

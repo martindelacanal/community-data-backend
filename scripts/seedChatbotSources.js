@@ -1,6 +1,6 @@
 'use strict';
 // Explicit initial references. Never crawls links or modifies existing sources/settings.
-const mysql = require('mysql2/promise');
+const mysql = require('./mysql');
 const { randomUUID } = require('node:crypto');
 const path = require('node:path');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });

@@ -5,7 +5,7 @@
 //   node scripts/2026-10-07_volunteerNotificationAutoLocations.js --target=production --apply
 // Uses the existing .env development/production database blocks. Credentials
 // never appear in command arguments or output. Run before deploying the API.
-const mysql = require('mysql2/promise');
+const mysql = require('./mysql');
 const { databaseConfig } = require('./migrateHealthWristbands');
 
 const DEFAULT_EMAILS = ['alex@bienestariswellbeing.org', 'karenantillon22@yahoo.com'];

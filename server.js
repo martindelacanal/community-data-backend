@@ -5,8 +5,8 @@ const port = process.env.PORT || 3000;
 
 const server = http.createServer(app);
 const mysqlConnection = require('./api/connection/connection.js');
-const schedule = require('node-schedule');
-const { RecurrenceRule } = require('node-schedule');
+const { registerScheduledJobs } = require('./api/services/scheduledJobs');
+const { reportPassword } = require('./api/email/reportPassword');
 
 const logger = require('./api/utils/logger.js');
 const { runScheduledReports } = require('./api/services/scheduledReportDelivery');
@@ -28,7 +28,7 @@ const { getNewRegistrationsExcel, getNewRegistrationsWithoutHealthInsuranceExcel
 let isHealthMetricsDriveSyncRunning = false;
 
 let processingClinicConfirmations = false;
-schedule.scheduleJob('*/15 * * * * *', async () => {
+async function confirmations() {
     if (processingClinicConfirmations) return;
     processingClinicConfirmations = true;
     try {
@@ -38,10 +38,10 @@ schedule.scheduleJob('*/15 * * * * *', async () => {
     } finally {
         processingClinicConfirmations = false;
     }
-});
+}
 
 let processingParticipantEmails = false;
-schedule.scheduleJob('*/10 * * * * *', async () => {
+async function participantEmails() {
     if (processingParticipantEmails) return;
     processingParticipantEmails = true;
     try {
@@ -51,11 +51,11 @@ schedule.scheduleJob('*/10 * * * * *', async () => {
     } finally {
         processingParticipantEmails = false;
     }
-});
+}
 
-schedule.scheduleJob('0 * * * *', async () => { // Se ejecuta cada hora
+async function offboarding() {
     // Modificar todos los delivery_log con operation_id = 3 y offboarding_date = null que hayan sido creados hace más de 5 horas y agregarle la fecha actual
-    const [rows] = await mysqlConnection.promise().query(`
+    await mysqlConnection.promise().query(`
         UPDATE delivery_log dl
         JOIN user u ON dl.user_id = u.id
         SET dl.offboarding_date = NOW(),
@@ -65,7 +65,7 @@ schedule.scheduleJob('0 * * * *', async () => { // Se ejecuta cada hora
           AND dl.offboarding_date IS NULL
           AND dl.creation_date < DATE_SUB(NOW(), INTERVAL 5 HOUR)
     `);
-});
+}
 
 // Build the "specific" health report CSVs (Eligibility + Members Exclusive)
 // for the scheduled report emails. Only IEHP (client 1) and Molina (client 2)
@@ -113,6 +113,7 @@ async function sendScheduledReport({ frequency, audience, period, clientId, clie
     const monthly = frequency === 'monthly';
     const admin = audience === 'admin';
     const subject = `${monthly ? 'Monthly ' : ''}Bienestar Community report for ${clientName} - ${label}`;
+    const password = admin ? null : reportPassword();
     const attachmentNote = admin
         ? 'The files are attached separately and open directly, without a password.'
         : 'The file is password protected.';
@@ -137,34 +138,13 @@ async function sendScheduledReport({ frequency, audience, period, clientId, clie
         ], summary, emails);
     }
     return email.sendEmailWithExcelAttachment(
-        subject, message, raw, uninsured, summary, registrations, 'bienestarcommunity', emails, specific
+        subject, message, raw, uninsured, summary, registrations, password, emails, specific
     );
 }
 
-function scheduleReports(frequency, audience, dayOfWeek, hour) {
-    const rule = new RecurrenceRule();
-    rule.dayOfWeek = dayOfWeek;
-    rule.hour = hour;
-    rule.minute = 0;
-    rule.tz = 'America/Los_Angeles';
-    schedule.scheduleJob(rule, scheduledDate => runScheduledReports({
-        scheduledDate, frequency, audience, findRecipients: findReportRecipients, send: sendScheduledReport, logger
-    }));
-}
-
-scheduleReports('weekly', 'admin', 0, 22);
-scheduleReports('weekly', 'client', 1, 0);
-scheduleReports('monthly', 'admin', 0, 22);
-scheduleReports('monthly', 'client', 1, 0);
-
-const healthMetricsDriveSyncRule = new RecurrenceRule();
-healthMetricsDriveSyncRule.hour = [12, 18];
-healthMetricsDriveSyncRule.minute = 0;
-healthMetricsDriveSyncRule.tz = 'America/Los_Angeles';
-
 const DRIVE_SYNC_ALERT_EMAILS = ['martin.delacanalerbetta@gmail.com'];
 
-const driveSyncJob = schedule.scheduleJob(healthMetricsDriveSyncRule, async () => {
+async function driveSync() {
     if (!isHealthMetricsDriveSyncEnabled()) {
         logger.info('Scheduled Drive CSV sync is disabled. Skipping scheduled execution.');
         return;
@@ -197,9 +177,18 @@ const driveSyncJob = schedule.scheduleJob(healthMetricsDriveSyncRule, async () =
     } finally {
         isHealthMetricsDriveSyncRunning = false;
     }
-});
+}
 
-const driveSyncNextRun = driveSyncJob && driveSyncJob.nextInvocation();
+const driveSyncJob = registerScheduledJobs({
+    confirmations,
+    participantEmails,
+    offboarding,
+    driveSync,
+    report: options => runScheduledReports({
+        ...options, findRecipients: findReportRecipients, send: sendScheduledReport, logger
+    })
+});
+const driveSyncNextRun = driveSyncJob.getNextRun();
 logger.info(
     `Drive CSV sync scheduler registered. enabled=${isHealthMetricsDriveSyncEnabled()}, ` +
     `tz=America/Los_Angeles, hours=12,18, nextRun=${driveSyncNextRun ? driveSyncNextRun.toISOString() : 'none'}`

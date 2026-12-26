@@ -52,7 +52,7 @@ async function findEventEntry(connection, eventId, userId, timezone) {
   const [rows] = await connection.query(`SELECT s.id, (SELECT c.id FROM health_event_scan c WHERE c.paired_scan_id=s.id LIMIT 1) checkout_id
     FROM health_event_scan s INNER JOIN health_event_stand st ON st.id=s.stand_id
     WHERE s.health_event_id=? AND s.scanned_user_id=? AND s.scan_type='checkin' AND st.is_entry='Y'
-      AND DATE(CONVERT_TZ(s.scanned_at, @@session.time_zone, ?)) = DATE(CONVERT_TZ(NOW(), @@session.time_zone, ?))
+      AND ${sameEventDay('s.scanned_at')}
     ORDER BY s.scanned_at DESC, s.id DESC LIMIT 1 FOR UPDATE`, [eventId, userId, timezone, timezone]);
   return rows[0] || null;
 }

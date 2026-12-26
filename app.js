@@ -2,11 +2,11 @@ const express = require('express');
 const app = express();
 const bodyParser = require('body-parser');
 const cors = require('cors');
+const apiResponseHeaders = require('./api/utils/apiResponseHeaders');
 
-// const trustProxySetting = process.env.EXPRESS_TRUST_PROXY || 'loopback, linklocal, uniquelocal';
-
-// app.set('trust proxy', trustProxySetting);
+app.disable('x-powered-by');
 app.set('trust proxy', 1);
+app.use('/api', apiResponseHeaders);
 app.use(bodyParser.urlencoded({extended: false}));
 // Bulk preflight contains a bounded CSV; keep the ordinary JSON limit unchanged.
 app.use('/api/article/bulk/validate', bodyParser.json({ limit: '5mb' }));

@@ -1,3 +1,4 @@
+const { temporaryPassword } = require('../utils/temporaryPassword');
 const { validPersonName, validBirthDate, lockParticipantIdentity, findDuplicateParticipant } = require('../utils/participantIdentity');
 const { validPrivacyConsent, savePrivacyConsent } = require('../services/volunteerPrivacyConsent');
 const express = require('express');
@@ -2777,22 +2778,20 @@ router.delete('/user/reset-password/:idUser', verifyToken, async (req, res) => {
     try {
       const { idUser } = req.params;
 
-      // const newPassword = Math.random().toString(36).slice(-8);
-      const newPassword = 'bienestar';
-      let passwordHash = await bcryptjs.hash(newPassword, 8);
+      const newPassword = temporaryPassword();
+      const passwordHash = await bcryptjs.hash(newPassword, 10);
 
       const [rows2] = await mysqlConnection.promise().query('update user set password = ?, reset_password = "Y" where id = ?',
         [passwordHash, idUser]);
 
       if (rows2.affectedRows > 0) {
-        res.json({ password: newPassword });
+        res.set('Cache-Control', 'no-store').json({ password: newPassword });
       } else {
         res.status(500).json('Could not update password');
       }
 
     } catch (error) {
-      console.log(error);
-      logger.error(error);
+      logger.error(`Assisted password reset failed: ${error.code || error.name || 'Error'}`);
       res.status(500).json('Internal server error');
     }
   } else {

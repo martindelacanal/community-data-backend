@@ -17,7 +17,7 @@
  */
 const path = require('path');
 const fs = require('fs');
-const mysql = require('mysql2/promise');
+const mysql = require('./mysql');
 
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const { uploadImageWithVariants } = require('../api/services/imageVariants');

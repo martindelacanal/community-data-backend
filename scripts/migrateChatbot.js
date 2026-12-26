@@ -1,7 +1,7 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
-const mysql = require('mysql2/promise');
+const mysql = require('./mysql');
 const { databaseConfig } = require('./migrateHealthWristbands');
 const { migrateSearch } = require('./migrateChatbotSearch');
 const { migratePublicLimit } = require('./migrateChatbotPublicLimit');

@@ -1,8 +1,20 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { checkoutValidation } = require('./eventCheckout');
+const { checkoutValidation, findEventEntry } = require('./eventCheckout');
 const { validPersonName, normalizeName, validBirthDate } = require('./participantIdentity');
 const { validPrivacyConsent } = require('../services/volunteerPrivacyConsent');
+
+test('exit and entry use the same day fallback when MySQL time zone tables are unavailable', async () => {
+  const zone = 'America/Los_Angeles';
+  const entry = await findEventEntry({ async query(sql, params) {
+    assert.deepEqual(params, [7, 17, zone, zone]);
+    assert.match(sql, /COALESCE\(CONVERT_TZ\(s\.scanned_at, @@session\.time_zone, \?\), s\.scanned_at\)/);
+    assert.match(sql, /COALESCE\(CONVERT_TZ\(NOW\(\), @@session\.time_zone, \?\), NOW\(\)\)/);
+    assert.match(sql, /LIMIT 1 FOR UPDATE/);
+    return [[{ id: 23, checkout_id: null }]];
+  } }, 7, 17, zone);
+  assert.deepEqual(entry, { id: 23, checkout_id: null });
+});
 const questions = [
   { id: 1, question_type: 'single', required: 'Y', options: [{ id: 10 }, { id: 11 }] },
   { id: 2, question_type: 'text', required: 'Y', depends_on_question_id: 1, depends_on_option_id: 10 },

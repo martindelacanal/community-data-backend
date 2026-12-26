@@ -1100,7 +1100,7 @@ async function fetchInteractionAcquisition(connection, language = 'en', rawFilte
         COALESCE(NULLIF(fs.first_channel, ''), 'unknown') AS metric_key,
         COUNT(*) AS total_new
       FROM acquisition_cohort fs
-      GROUP BY DATE(fs.first_seen_at), metric_key
+      GROUP BY metric_date, metric_key
       UNION ALL
       SELECT
         'source' AS breakdown,

@@ -4,6 +4,14 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const nodemailer = require('nodemailer');
 const { runScheduledReports } = require('../services/scheduledReportDelivery');
+const { reportPassword } = require('./reportPassword');
+
+test('client archives require an explicit password and preserve its exact value', () => {
+  for (const value of [undefined, '', '   ']) {
+    assert.throws(() => reportPassword({ REPORT_ZIP_PASSWORD: value }), { code: 'EREPORTPASSWORD' });
+  }
+  assert.equal(reportPassword({ REPORT_ZIP_PASSWORD: ' fixture ' }), ' fixture ');
+});
 
 const aid = 'admin@example.org';
 const operations = 'operations@example.org';

@@ -19,7 +19,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const mysql = require('mysql2/promise');
+const mysql = require('./mysql');
 
 const ENV_PATH = path.join(path.resolve(__dirname, '..'), '.env');
 const TARGET = String(process.argv[2] || '').toLowerCase();

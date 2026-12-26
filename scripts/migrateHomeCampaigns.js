@@ -41,7 +41,7 @@ async function migrateHomeCampaigns(connection) {
 }
 
 if (require.main === module) {
-  const mysql = require('mysql2/promise');
+  const mysql = require('./mysql');
   const { databaseConfig } = require('./migrateHealthWristbands');
   (async () => {
     const target = process.argv.find(value => value.startsWith('--target='))?.slice(9);

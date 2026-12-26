@@ -1,6 +1,6 @@
 'use strict';
 
-const mysql = require('mysql2/promise');
+const mysql = require('./mysql');
 const { databaseConfig } = require('./migrateHealthWristbands');
 const { DEFAULT_PUBLIC_DAILY_MESSAGE_LIMIT } = require('../api/services/chatbotLimits');
 

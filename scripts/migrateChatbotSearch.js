@@ -1,6 +1,6 @@
 'use strict';
 
-const mysql = require('mysql2/promise');
+const mysql = require('./mysql');
 const { databaseConfig } = require('./migrateHealthWristbands');
 
 // Additive: the existing chunk/vector table is never rebuilt or locked by an

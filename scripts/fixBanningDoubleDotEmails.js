@@ -14,7 +14,7 @@
  */
 const fs = require('fs');
 const path = require('path');
-const mysql = require('mysql2/promise');
+const mysql = require('./mysql');
 
 const [, , host, user, database, port] = process.argv;
 const password = process.env.PW;

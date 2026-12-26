@@ -13,7 +13,7 @@ const path = require('path');
 require('dotenv').config({ path: path.resolve(__dirname, '../.env') });
 
 const sharp = require('sharp');
-const mysql = require('mysql2/promise');
+const mysql = require('./mysql');
 const {
   S3Client,
   GetObjectCommand,

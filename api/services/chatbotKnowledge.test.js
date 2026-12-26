@@ -4,6 +4,32 @@ const assert = require('node:assert/strict');
 const { publicAddress, validateUrl, fetchPage, ingestSource, splitText, plain, retrieveContext, extractPdf } = require('./chatbotKnowledge');
 const { MAX_TOTAL_CHUNKS } = require('./chatbotLimits');
 
+test('HTML source text respects hidden ancestors, multiple mains, nested tables and accessible answers', async () => {
+  const html = '<title>Public &amp; local</title><nav><main>Menu</main></nav><div hidden><main>Private</main></div>' +
+    '<main><header><h2>First section</h2></header><p>Visible &amp; useful</p>' +
+    '<div aria-hidden="TRUE"><button aria-expanded="true" aria-controls="draft">Ignore</button></div>' +
+    '<p id="draft" hidden>Draft</p><table><tr><th>Clinic</th><th>Hours</th></tr>' +
+    '<tr><td>East</td><td><table><tr><td>Monday</td><td>8 AM</td></tr></table></td></tr></table></main>' +
+    '<section role="main"><div role="button" aria-controls="a b" aria-expanded="false">Options</div>' +
+    '<p hidden id="a">Accessible by bus</p><p aria-hidden="true" id="b">Parking available</p></section>';
+  const source = await ingestSource({ url: 'https://example.org/' }, {
+    fetcher: async url => ({ buffer: Buffer.from(html), type: 'text/html', url }),
+    embedder: async chunks => chunks.map(() => [1])
+  });
+  const text = source.chunks.map(c => c.text).join('\n');
+  assert.equal(source.title, 'Public & local');
+  assert.match(text, /First section\nVisible & useful/);
+  assert.match(text, /Clinic: East \| Hours: Monday \| 8 AM/);
+  assert.match(text, /Accessible by bus\nParking available/);
+  assert.doesNotMatch(text, /Private|Menu|Draft|Ignore/);
+});
+
+test('plain keeps text order without applying labels to merged table cells', () => {
+  assert.equal(plain('<header>Logo</header><article>A<br>B</article><template>Ignore</template>'), 'A\nB');
+  assert.equal(plain('<table><tr><th>Site</th><th>Day</th></tr><tr><td colspan="2">Closed</td></tr></table>'), 'Site | Day\nClosed');
+  assert.equal(plain('<span>'.repeat(1500) + 'Text' + '</span>'.repeat(1500)), 'Text');
+});
+
 test('source URL policy excludes internal addresses, alternate IP formats, ports and credentials', () => {
   for (const url of ['http://www.cdc.gov', 'https://localhost/a', 'https://127.0.0.1/', 'https://2130706433/',
     'https://0x7f000001/', 'https://169.254.169.254/latest/meta-data', 'https://[::1]/',

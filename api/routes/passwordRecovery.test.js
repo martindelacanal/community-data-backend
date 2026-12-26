@@ -147,7 +147,9 @@ test('email recovery leaves volunteers waiting for approval disabled', async t =
 test('legacy mobile payload keeps its password response and marks the account for password change', async t => {
   const f = await fixture(t);
   const result = await f.reset();
-  assert.deepEqual(result, { status: 200, data: { password: 'bienestar', username: account.username } });
+  assert.equal(result.status, 200);
+  assert.equal(result.data.username, account.username);
+  assert.match(result.data.password, /^[A-Za-z0-9]{18}$/);
   assert.equal(f.writes.length, 1);
   assert.equal(f.writes[0].id, account.id);
   assert.ok(await bcrypt.compare(result.data.password, f.writes[0].hash));

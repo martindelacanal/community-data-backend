@@ -2,7 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const mysql = require('mysql2/promise');
+const mysql = require('./mysql');
 const dotenv = require('dotenv');
 
 function databaseConfig(target, envPath = path.resolve(__dirname, '..', '.env')) {

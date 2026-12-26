@@ -262,10 +262,9 @@ for command_name in node npm pm2; do
 done
 
 node -e '
-  const [major, minor, patch] = process.versions.node.split(".").map(Number);
-  const minimum = { 22: [23, 4], 24: [22, 1] }[major];
-  if (!minimum || minor < minimum[0] || (minor === minimum[0] && patch < minimum[1])) {
-    console.error("[REMOTE ERROR] Actualiza Node a 22.23.4+ o 24.22.1+ antes del deploy; actual: " + process.version);
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  if (![22, 24].includes(major) || minor < 24) {
+    console.error("[REMOTE ERROR] Actualiza Node a 22.24.0+ o 24.24.0+ antes del deploy; actual: " + process.version);
     process.exit(1);
   }
 '
@@ -279,6 +278,14 @@ cd "$repo"
 for required_file in .env package.json package-lock.json app.js server.js; do
   test -f "$required_file" || fail "Falta $repo/$required_file."
 done
+
+# Verify the private configuration before switching commits or restarting PM2.
+node -r dotenv/config -e '
+  if (!process.env.REPORT_ZIP_PASSWORD?.trim()) {
+    console.error("[REMOTE ERROR] Configura REPORT_ZIP_PASSWORD para los reportes de clientes.");
+    process.exit(1);
+  }
+'
 
 current_branch="$(git branch --show-current)"
 test "$current_branch" = "$branch" ||

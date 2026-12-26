@@ -56,7 +56,7 @@ async function saveParticipantRegistration(db, eventId, userId, options = {}) {
   if (contact) {
     await db.query(
       `INSERT INTO health_event_confirmation(registration_id,reservation_version,language,include_default_login)
-       VALUES (?,?,?,?)`, [registrationId, version, language, options.includeDefaultLogin ? 1 : 0]);
+       VALUES (?,?,?,?)`, [registrationId, version, language, options.includeUsername ? 1 : 0]);
   }
   return { registration_id: registrationId, already_registered: false, confirmation_email: contact ? 'queued' : 'no_email' };
 }

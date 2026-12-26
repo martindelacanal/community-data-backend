@@ -9,7 +9,7 @@
  *   - Reuses an existing user when the email already belongs to a user whose
  *     DOB or name matches (BIW participants); their password is NOT touched.
  *   - Otherwise creates a role-5 user with username firstname.lastname[N] and
- *     password 'bienestarcommunity' (bcrypt). The email is stored on the user
+ *     a unique temporary password. The email is stored on the user
  *     only for its FIRST occurrence (user.email is UNIQUE; families share
  *     emails) — every registration keeps contact_email regardless.
  *   - Creates the health_event_registration (source 'import_jotform',
@@ -24,8 +24,10 @@
  */
 const fs = require('fs');
 const path = require('path');
-const mysql = require('mysql2/promise');
+const mysql = require('./mysql');
 const bcryptjs = require('bcryptjs');
+const { temporaryPassword } = require('../api/utils/temporaryPassword');
+const { credentialExportPassword, writeCredentialExport } = require('./importCredentials');
 
 const [, , host, user, database, port] = process.argv;
 const password = process.env.PW;
@@ -37,8 +39,9 @@ if (!host || !user || !database || !port || password == null) {
 }
 
 const SOURCE = 'c:/Users/marti/Desktop/TRABAJO/PROYECTOS/COMMUNITY_DATA/BASE DE DATOS/BANNING/registrants_parsed.json';
-const OUTPUT_CSV = `c:/Users/marti/Desktop/TRABAJO/PROYECTOS/COMMUNITY_DATA/BASE DE DATOS/BANNING/credenciales_migrados_${database}_${host === 'localhost' ? 'dev' : 'prod'}.csv`;
-const DEFAULT_PASSWORD = 'bienestarcommunity';
+const OUTPUT_CSV = `c:/Users/marti/Desktop/TRABAJO/PROYECTOS/COMMUNITY_DATA/BASE DE DATOS/BANNING/credenciales_migrados_${database}_${host === 'localhost' ? 'dev' : 'prod'}${DRY_RUN ? '_DRYRUN' : ''}.csv`;
+// Set IMPORT_CREDENTIALS_PASSWORD privately before a live import.
+const archivePassword = DRY_RUN ? null : credentialExportPassword();
 
 const norm = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
 
@@ -191,6 +194,7 @@ function priorityKey(raw) {
     let userId = null;
     let username = null;
     let assignedEmail = null;
+    let issuedPassword = null;
     let matchedExisting = false;
     if (email) {
       const [candidates] = await c.query(
@@ -228,13 +232,14 @@ function priorityKey(raw) {
       if (email) usedEmails.add(email);
 
       if (!DRY_RUN) {
-        const passwordHash = await bcryptjs.hash(DEFAULT_PASSWORD, 8);
+        issuedPassword = temporaryPassword();
+        const passwordHash = await bcryptjs.hash(issuedPassword, 10);
         const [ins] = await c.query(
           'INSERT INTO user(username, password, email, role_id, client_id, firstname, lastname, date_of_birth, phone, \
             zipcode, first_location_id, location_id, household_size, language, legal_consent_accepted, \
-            legal_consent_accepted_at, legal_consent_version) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            legal_consent_accepted_at, legal_consent_version, reset_password) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
           [username, passwordHash, assignedEmail, 5, eventClientId || null, firstName, lastName, primary.dob, phone,
-            zip, event.location_id, event.location_id, 1, 'en', 1, new Date(), '2026-03-02']);
+            zip, event.location_id, event.location_id, 1, 'en', 1, new Date(), '2026-03-02', 'Y']);
         userId = ins.insertId;
         if (eventClientId) {
           await c.query('INSERT IGNORE INTO client_user(client_id, user_id) VALUES (?,?)', [eventClientId, userId]);
@@ -400,6 +405,7 @@ function priorityKey(raw) {
       email: assignedEmail || '',
       contact: email || '',
       matched: matchedExisting,
+      temporaryPassword: issuedPassword,
       dates: person.rows.map(r => dateFromAttend(r.date_attend)).filter(Boolean).join(' + ')
     });
   }
@@ -409,11 +415,13 @@ function priorityKey(raw) {
   for (const cred of credentials) {
     csvLines.push([
       `"${cred.name.replace(/"/g, '""')}"`, cred.username, cred.email, cred.contact,
-      cred.matched ? '(kept their current password)' : DEFAULT_PASSWORD,
+      '', // Passwords go only in the protected ZIP.
       cred.matched ? 'yes' : 'no', cred.dates || ''
     ].join(','));
   }
-  fs.writeFileSync(OUTPUT_CSV, '\ufeff' + csvLines.join('\n'), 'utf8');
+  const archive = await writeCredentialExport(OUTPUT_CSV, credentials, archivePassword);
+  if (archive) log(`Protected temporary passwords: ${archive}`);
+  fs.writeFileSync(OUTPUT_CSV, '\ufeff' + csvLines.join('\n'), { encoding: 'utf8', mode: 0o600 });
 
   log(`DONE — created users=${created}, matched existing=${reusedUsers}, skipped(already imported)=${skipped}, appointments=${appointmentsBooked}`);
   log(`credentials CSV: ${OUTPUT_CSV}`);

@@ -60,7 +60,7 @@ async function main() {
   const positional = args.filter(a => a !== '--apply');
   assert.equal(positional.length, 4, 'Usage: node scripts/backfillHealthEventConfiguration.js SOURCE_ID SOURCE_SLUG TARGET_ID TARGET_SLUG [--apply]');
   const [sourceId, sourceSlug, targetId, targetSlug] = positional;
-  const pool = require('mysql2/promise').createPool({ host: process.env.DB_HOST, user: process.env.DB_USER, password: process.env.DB_PASSWORD, database: process.env.DB_DATABASE, port: Number(process.env.DB_PORT || 3306), connectionLimit: 1, dateStrings: true });
+  const pool = require('./mysql').createPool({ host: process.env.DB_HOST, user: process.env.DB_USER, password: process.env.DB_PASSWORD, database: process.env.DB_DATABASE, port: Number(process.env.DB_PORT || 3306), connectionLimit: 1, dateStrings: true });
   const backupPath = path.join(os.tmpdir(), `health-event-configuration-${sourceId}-${targetId}-${randomUUID()}.json`);
   try {
     const result = await backfillHealthEventConfiguration({ pool, sourceId: Number(sourceId), targetId: Number(targetId), sourceSlug, targetSlug, apply,

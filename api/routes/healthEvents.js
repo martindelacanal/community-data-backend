@@ -60,7 +60,7 @@ const onsiteRegistration = require('../services/healthEventOnsiteRegistration');
 const { withLegacyMedicalQuestions, decodeLegacyMedicalAnswers } = require('../services/healthMedicalLegacyForm');
 const { VolunteerRegistrationError, volunteerApprovalStatus, requestVolunteerRegistration, reviewVolunteerRegistration,
   findInternalVolunteer, searchVolunteerAccounts, enrollInternalVolunteer } = require('../services/healthEventVolunteerRegistration');
-const { DEFAULT_HEALTH_PASSWORD } = require('../services/healthEventConfirmation');
+const { temporaryPassword } = require('../utils/temporaryPassword');
 const { validateClinicContactEmail } = require('../utils/clinicContactEmail');
 const { normalizeWristbandSource, assertAssignableRegistration, buildHealthStaffDebounceKey, HealthWristbandError } = require('../utils/healthWristband');
 const {
@@ -994,17 +994,14 @@ router.post('/health-events/:slug/register', async (req, res) => {
 
     let userId;
     let createdAccount = false;
-    let createdWithDefaultPassword = false;
-    let createdUsername = null;
+    let credentials = null;
     if (authUser && authUser.role === 'beneficiary' && req.body.registering_for !== 'other') {
       userId = authUser.id;
     } else {
       let username = String(account.username || '').trim() || null;
-      // Password is optional since 2026-08: when the form does not send one the
-      // account gets the shared default and a first-login change prompt. Old
-      // bundles / native apps that still send a user-chosen password keep it.
+      // Old mobile apps may send a user-chosen password. Never echo it.
       const providedPassword = String(account.password || '');
-      const password = providedPassword || DEFAULT_HEALTH_PASSWORD;
+      const password = providedPassword || temporaryPassword();
       if ((providedPassword && providedPassword.length < 4) || !account.firstName || !account.phone) {
         await connection.rollback();
         logger.error('POST /health-events/:slug/register 400 INVALID_ACCOUNT_DATA (missing name/phone or short password)');
@@ -1033,7 +1030,7 @@ router.post('/health-events/:slug/register', async (req, res) => {
         }
       }
 
-      const passwordHash = await bcryptjs.hash(password, 8);
+      const passwordHash = await bcryptjs.hash(password, 10);
       userId = await createHealthEventUser(connection, {
         username,
         passwordHash,
@@ -1050,13 +1047,12 @@ router.post('/health-events/:slug/register', async (req, res) => {
       });
       if (!username) username = await assignBeneficiaryUsername(connection, userId, account.firstName);
       createdAccount = true;
-      createdWithDefaultPassword = !providedPassword;
-      createdUsername = username;
+      if (!providedPassword) credentials = { username, password };
     }
 
     const registration = await saveParticipantRegistration(connection, event.id, userId, {
       email: contact.email, language: account.uiLanguage, previousVersion: previousRegistration?.reservation_version,
-      includeDefaultLogin: createdWithDefaultPassword
+      includeUsername: !!credentials
     });
     const registrationId = registration.registration_id;
 
@@ -1081,12 +1077,8 @@ router.post('/health-events/:slug/register', async (req, res) => {
     res.status(200).json({
       ...registration,
       token,
-      reset_password: createdWithDefaultPassword ? 'Y' : 'N',
-      // Recordatorio en pantalla: hay gente que no deja email, así que el
-      // formulario muestra estas credenciales al terminar el registro.
-      credentials: createdWithDefaultPassword
-        ? { username: createdUsername, password: DEFAULT_HEALTH_PASSWORD }
-        : null
+      reset_password: credentials ? 'Y' : 'N',
+      credentials
     });
   } catch (error) {
     if (connection) {
@@ -1192,9 +1184,9 @@ router.post('/health-events/:slug/register/volunteer', async (req, res) => {
         return res.status(409).json({ error: 'EMAIL_TAKEN' });
       }
       const username = await generateUniqueUsername(connection, account.firstName, account.lastName);
-      credentials = { username, password: DEFAULT_HEALTH_PASSWORD };
+      credentials = { username, password: temporaryPassword() };
       userId = await createHealthEventUser(connection, {
-        username, passwordHash: await bcryptjs.hash(credentials.password, 8), email, roleId: 11,
+        username, passwordHash: await bcryptjs.hash(credentials.password, 10), email, roleId: 11,
         firstName: account.firstName, lastName: account.lastName, dateOfBirth: account.dateOfBirth || null,
         phone: String(account.phone).trim(), zipcode: account.zipcode || null, locationId: event.location_id,
         uiLanguage: account.uiLanguage, enabled: 'N', resetPassword: 'Y'
@@ -1211,7 +1203,7 @@ router.post('/health-events/:slug/register/volunteer', async (req, res) => {
     await applyProfileAnswers(connection, userId, questionsById, answers);
     await connection.commit();
 
-    // Registrant emails (best effort, after commit): credentials plus the same
+    // Registrant emails (best effort, after commit): username plus the same
     // signed Terms & Conditions copy sent by the general volunteer form.
     try {
       const emailModule = require('../email/email');
@@ -1222,7 +1214,7 @@ router.post('/health-events/:slug/register/volunteer', async (req, res) => {
           language,
           eventNameEn: event.name_en,
           eventNameEs: event.name_es,
-          ...credentials,
+          username: credentials.username,
           pendingApproval: true
         }).catch(() => { /* logged inside */ });
       }
@@ -2649,7 +2641,7 @@ router.get('/health-events/:id(\\d+)/registrants', verifyToken, requireVolunteer
 
     const [rows] = await mysqlConnection.promise().query(
       `SELECT r.id AS registration_id, r.user_id, u.firstname, u.lastname, u.email, u.username, u.phone,
-              u.reset_password, u.password AS password_hash, r.source, r.submitted_at,
+              u.reset_password, r.source, r.submitted_at,
               (SELECT GROUP_CONCAT(DATE_FORMAT(d.event_date, '%Y-%m-%d') ORDER BY d.event_date SEPARATOR ', ')
                  FROM health_event_registration_date d WHERE d.registration_id = r.id) AS dates,
               (SELECT COUNT(*) FROM health_event_scan s JOIN health_event_stand st ON st.id = s.stand_id
@@ -2667,27 +2659,22 @@ router.get('/health-events/:id(\\d+)/registrants', verifyToken, requireVolunteer
        ORDER BY u.firstname ASC, u.lastname ASC, r.id DESC
        LIMIT ? OFFSET ?`, [...params, pageSize, (page - 1) * pageSize]);
 
-    // Page-sized bcrypt checks only (≤100): tells the desk whether the person
-    // can sign in with the shared default password or has set their own.
-    const mapped = [];
-    for (const row of rows) {
-      const hasDefault = row.reset_password === 'Y' && await hasDefaultHealthPassword(row.password_hash);
-      mapped.push({
-        registration_id: row.registration_id,
-        user_id: row.user_id,
-        firstname: row.firstname,
-        lastname: row.lastname,
-        email: row.email,
-        username: row.username,
-        phone: row.phone,
-        source: row.source,
-        submitted_at: row.submitted_at,
-        dates: row.dates,
-        checkins: row.checkins,
-        appointment_summary: row.appointment_summary,
-        has_default_password: hasDefault
-      });
-    }
+    // Keep the existing mobile status field. Never read hashes into a listing.
+    const mapped = rows.map(row => ({
+      registration_id: row.registration_id,
+      user_id: row.user_id,
+      firstname: row.firstname,
+      lastname: row.lastname,
+      email: row.email,
+      username: row.username,
+      phone: row.phone,
+      source: row.source,
+      submitted_at: row.submitted_at,
+      dates: row.dates,
+      checkins: row.checkins,
+      appointment_summary: row.appointment_summary,
+      has_default_password: row.reset_password === 'Y'
+    }));
 
     res.status(200).json({ total: countRows[0].total, page, pageSize, rows: mapped });
   } catch (error) {
@@ -2696,7 +2683,7 @@ router.get('/health-events/:id(\\d+)/registrants', verifyToken, requireVolunteer
   }
 });
 
-/** Entry-stand volunteers can hand a registrant back the default password. */
+/** Entry-stand volunteers can issue a fresh temporary password. */
 router.put('/health-events/:id(\\d+)/registrants/:userId(\\d+)/reset-password', verifyToken, requireVolunteer, async (req, res) => {
   try {
     const eventId = Number(req.params.id);
@@ -2719,7 +2706,7 @@ router.put('/health-events/:id(\\d+)/registrants/:userId(\\d+)/reset-password', 
     if (!registered.length) {
       return res.status(404).json({ error: 'NOT_FOUND' });
     }
-    const credentials = await resetUserToDefaultPassword(userId, 5);
+    const credentials = await issueTemporaryPassword(userId, 5);
     if (!credentials) {
       return res.status(404).json({ error: 'NOT_FOUND' });
     }
@@ -3424,20 +3411,6 @@ function answerToCsvText(answer, lang) {
 }
 
 /**
- * True when the stored hash is the shared default password. Only called for
- * rows flagged reset_password='Y' (cheap gate): the flag alone is not enough
- * because older admin tools set it with a different default ('communitydata').
- */
-async function hasDefaultHealthPassword(passwordHash) {
-  if (!passwordHash) return false;
-  try {
-    return await bcryptjs.compare(DEFAULT_HEALTH_PASSWORD, passwordHash);
-  } catch (e) {
-    return false;
-  }
-}
-
-/**
  * Full CSV export of one audience's registrations: profile + credentials
  * status + dates/appointments/check-ins + one column per form question.
  */
@@ -3459,7 +3432,7 @@ router.get('/health-events/:id(\\d+)/registrations/csv', verifyToken, requireAdm
 
     const [rows] = await mysqlConnection.promise().query(
       `SELECT r.id AS registration_id, r.user_id, u.firstname, u.lastname, u.email, u.username, u.phone,
-              u.date_of_birth, u.zipcode, u.enabled AS user_enabled, u.reset_password, u.password AS password_hash,
+              u.date_of_birth, u.zipcode, u.enabled AS user_enabled, u.reset_password,
               r.contact_email, r.source, r.status, r.submitted_at,
               (SELECT GROUP_CONCAT(CONCAT(DATE_FORMAT(d.event_date, '%Y-%m-%d'),
                       COALESCE(CONCAT(' (', d.priority_service, ')'), '')) ORDER BY d.event_date SEPARATOR ', ')
@@ -3489,7 +3462,8 @@ router.get('/health-events/:id(\\d+)/registrations/csv', verifyToken, requireAdm
       answersByRegistration.get(answer.registration_id).set(answer.question_id, answer);
     }
 
-    const ownPasswordLabel = lang === 'es' ? 'Tiene contraseña propia' : 'Has their own password';
+    const resetLabel = lang === 'es' ? 'Cambio pendiente' : 'Change required';
+    const ownPasswordLabel = lang === 'es' ? 'Contraseña personal' : 'Personal password';
     const header = [
       { id: 'registration_id', title: 'Registration ID' },
       { id: 'firstname', title: 'First name' },
@@ -3499,7 +3473,7 @@ router.get('/health-events/:id(\\d+)/registrations/csv', verifyToken, requireAdm
       { id: 'date_of_birth', title: 'Date of birth' },
       { id: 'zipcode', title: 'Zipcode' },
       { id: 'username', title: 'Username' },
-      { id: 'password', title: 'Password' },
+      { id: 'password_status', title: lang === 'es' ? 'Estado de contraseña' : 'Password status' },
       ...(role === 'volunteer' ? [{ id: 'approved', title: 'Approved' }] : []),
       { id: 'source', title: 'Source' },
       { id: 'status', title: 'Status' },
@@ -3524,9 +3498,7 @@ router.get('/health-events/:id(\\d+)/registrations/csv', verifyToken, requireAdm
         date_of_birth: row.date_of_birth ? toSqlDateString(row.date_of_birth) : '',
         zipcode: row.zipcode || '',
         username: row.username || '',
-        password: (row.reset_password === 'Y' && await hasDefaultHealthPassword(row.password_hash))
-          ? DEFAULT_HEALTH_PASSWORD
-          : ownPasswordLabel,
+        password_status: row.reset_password === 'Y' ? resetLabel : ownPasswordLabel,
         source: row.source || '',
         status: row.status || '',
         submitted_at: toSqlDateTimeString(row.submitted_at) || '',
@@ -3775,10 +3747,10 @@ router.post('/health-events/:id(\\d+)/volunteers', verifyToken, requireAdmin, as
     }
     if (!user) {
       const username = await generateUniqueUsername(connection, firstName.trim(), (lastName || '').trim());
-      const password = DEFAULT_HEALTH_PASSWORD;
+      const password = temporaryPassword();
       const userId = await createHealthEventUser(connection, {
         username,
-        passwordHash: await bcryptjs.hash(password, 8),
+        passwordHash: await bcryptjs.hash(password, 10),
         email,
         roleId: 11,
         firstName: firstName.trim(),
@@ -3797,7 +3769,7 @@ router.post('/health-events/:id(\\d+)/volunteers', verifyToken, requireAdmin, as
     const enrollment = await enrollInternalVolunteer(connection, id, user, email);
     await connection.commit();
 
-    // Best-effort emails after commit: credentials to the volunteer (when fresh
+    // Best-effort emails after commit: username to the volunteer (when fresh
     // ones were generated) + the per-event volunteer notification list.
     if (credentials) {
       try {
@@ -3809,7 +3781,6 @@ router.post('/health-events/:id(\\d+)/volunteers', verifyToken, requireAdmin, as
             eventNameEn: event.name_en,
             eventNameEs: event.name_es,
             username: credentials.username,
-            password: credentials.password,
             pendingApproval: false
           }).catch(() => { /* logged inside */ });
         }
@@ -3863,24 +3834,22 @@ async function decideVolunteerRegistration(req, res) {
 router.put('/health-events/:eventId(\\d+)/volunteers/:userId(\\d+)/:decision(approve|reject)', verifyToken, requireAdmin, decideVolunteerRegistration);
 router.put('/health-events/volunteers/:userId(\\d+)/approve', verifyToken, requireAdmin, decideVolunteerRegistration);
 
-/**
- * Shared reset: sets the account back to the default health-event password and
- * flags reset_password='Y' so the first-login change prompt appears. roleId
- * scopes which accounts each endpoint may touch (11 volunteers, 5 beneficiaries).
- */
-async function resetUserToDefaultPassword(userId, roleId) {
-  const [rows] = await mysqlConnection.promise().query(
-    'SELECT id, username FROM user WHERE id = ? AND role_id = ? LIMIT 1', [userId, roleId]);
+// Check the allowed role again when writing in case the account changed.
+async function issueTemporaryPassword(userId, roleId) {
+  const db = mysqlConnection.promise();
+  const [rows] = await db.query(
+    'SELECT username FROM user WHERE id = ? AND role_id = ? AND deleted = "N" LIMIT 1', [userId, roleId]);
   if (!rows.length) return null;
-  await mysqlConnection.promise().query(
-    'UPDATE user SET password = ?, reset_password = "Y" WHERE id = ?',
-    [await bcryptjs.hash(DEFAULT_HEALTH_PASSWORD, 8), userId]);
-  return { username: rows[0].username, password: DEFAULT_HEALTH_PASSWORD };
+  const password = temporaryPassword();
+  const [result] = await db.query(
+    'UPDATE user SET password = ?, reset_password = "Y" WHERE id = ? AND role_id = ? AND deleted = "N"',
+    [await bcryptjs.hash(password, 10), userId, roleId]);
+  return result.affectedRows === 1 ? { username: rows[0].username, password } : null;
 }
 
 router.put('/health-events/volunteers/:userId(\\d+)/reset-password', verifyToken, requireAdmin, async (req, res) => {
   try {
-    const credentials = await resetUserToDefaultPassword(Number(req.params.userId), 11);
+    const credentials = await issueTemporaryPassword(Number(req.params.userId), 11);
     if (!credentials) {
       return res.status(404).json({ error: 'NOT_FOUND' });
     }
@@ -3893,7 +3862,7 @@ router.put('/health-events/volunteers/:userId(\\d+)/reset-password', verifyToken
 
 router.put('/health-events/beneficiaries/:userId(\\d+)/reset-password', verifyToken, requireAdmin, async (req, res) => {
   try {
-    const credentials = await resetUserToDefaultPassword(Number(req.params.userId), 5);
+    const credentials = await issueTemporaryPassword(Number(req.params.userId), 5);
     if (!credentials) {
       return res.status(404).json({ error: 'NOT_FOUND' });
     }

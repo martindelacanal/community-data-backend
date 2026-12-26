@@ -2,7 +2,6 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const archiver = require('archiver');
 const nodemailer = require('nodemailer');
 
 test('Gmail authentication and outgoing messages use the same configured or default account', async t => {
@@ -13,8 +12,6 @@ test('Gmail authentication and outgoing messages use the same configured or defa
     else process.env.GMAIL_USER = previousUser;
     delete require.cache[mailPath];
   });
-  // The mail module is loaded twice to simulate two different process environments.
-  t.mock.method(archiver, 'registerFormat', () => {});
   const messages = [];
   const transport = t.mock.method(nodemailer, 'createTransport', () => ({
     async sendMail(message) {
@@ -41,5 +38,19 @@ test('Gmail authentication and outgoing messages use the same configured or defa
       [expected, 'community@bienestariswellbeing.org'],
       [expected, recipient]
     ]);
+    messages.length = 0;
+    for (const language of ['en', 'es']) {
+      const credentials = { username: 'sample&name', password: 'fixture-secret' };
+      const details = { to: recipient, language, eventNameEn: 'A & B', eventNameEs: 'A & B' };
+      await mail.sendHealthEventVolunteerCredentials({ ...details, ...credentials });
+      await mail.sendHealthEventBeneficiaryConfirmation({ ...details, credentials });
+    }
+    assert.equal(messages.length, 4);
+    for (const { text, html } of messages) {
+      assert.match(text, /sample&name/);
+      assert.match(html, /sample&amp;name/);
+      assert.match(html, /A &amp; B/);
+      assert.doesNotMatch(text + html, /fixture-secret/);
+    }
   }
 });

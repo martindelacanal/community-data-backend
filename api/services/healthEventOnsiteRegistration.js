@@ -6,7 +6,7 @@ const { assignBeneficiaryUsername } = require('../utils/beneficiaryUsername');
 const { isLegalConsentAccepted } = require('../utils/legalConsent');
 const { medicalServiceForBooking, medicalServiceRequiredSql } = require('../utils/healthMedicalService');
 const { lockActiveClinicManager } = require('./healthEventReservation');
-const { DEFAULT_HEALTH_PASSWORD } = require('./healthEventConfirmation');
+const { temporaryPassword } = require('../utils/temporaryPassword');
 const { fetchSlotsWithBooked } = require('./healthEventAppointments');
 const { nowInTimezone, toSqlDateString } = require('./healthEventPublicHome');
 
@@ -175,13 +175,14 @@ async function resolveUser(db, event, input, createHealthEventUser) {
     return { userId: user.id, credentials: null };
   }
   if (await findDuplicateParticipant(db, input.identity)) throw new OnsiteError('PARTICIPANT_EXISTS');
+  const password = temporaryPassword();
   const userId = await createHealthEventUser(db, {
     firstName: input.identity.firstName.trim(), lastName: input.identity.lastName.trim(), dateOfBirth: input.identity.dateOfBirth,
     phone: input.account.phone, uiLanguage: input.account.uiLanguage, roleId: 5, locationId: event.location_id,
-    passwordHash: await bcrypt.hash(DEFAULT_HEALTH_PASSWORD, 8), resetPassword: 'Y'
+    passwordHash: await bcrypt.hash(password, 10), resetPassword: 'Y'
   });
   const username = await assignBeneficiaryUsername(db, userId, input.identity.firstName);
-  return { userId, credentials: { username, password: DEFAULT_HEALTH_PASSWORD } };
+  return { userId, credentials: { username, password } };
 }
 
 async function registrationForBooking(db, eventId, userId, input) {

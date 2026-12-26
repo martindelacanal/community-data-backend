@@ -77,13 +77,21 @@ test('reset refuses invalid IDs and atomically excludes staff, deleted and disab
   });
   assert.equal(calls.length, 1);
   assert.match(calls[0][0], /r\.name = 'beneficiary'.*u\.deleted = 'N'.*u\.enabled = 'Y'/);
-  assert.deepEqual(calls[0][1], ['hashed:bienestar', 3]);
+  assert.match(calls[0][1][0], /^hashed:[A-Za-z0-9]{18}$/);
+  assert.equal(calls[0][1][1], 3);
 });
 
-test('delivery reset returns lowercase bienestar only after the beneficiary was updated', async () => {
-  await withServer({ query: async () => [{ affectedRows: 1 }] }, async base => {
-    const result = await fetch(`${base}/9/reset-password`, { method: 'POST' });
-    assert.equal(result.status, 200);
-    assert.deepEqual(await result.json(), { password: 'bienestar' });
+test('delivery issues a unique password only after updating the beneficiary', async () => {
+  const hashes = [];
+  await withServer({ query: async (sql, [hash]) => { hashes.push(hash); return [{ affectedRows: 1 }]; } }, async base => {
+    for (let i = 0; i < 2; i++) {
+      const result = await fetch(`${base}/9/reset-password`, { method: 'POST' });
+      assert.equal(result.status, 200);
+      assert.equal(result.headers.get('cache-control'), 'no-store');
+      const { password } = await result.json();
+      assert.match(password, /^[A-Za-z0-9]{18}$/);
+      assert.equal(hashes[i], 'hashed:' + password);
+    }
+    assert.notEqual(hashes[0], hashes[1]);
   });
 });

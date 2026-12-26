@@ -21,8 +21,7 @@
  */
 const fs = require('fs');
 const path = require('path');
-const mysql = require('mysql2/promise');
-const bcryptjs = require('bcryptjs');
+const mysql = require('./mysql');
 const { parse } = require('csv-parse/sync');
 
 const [, , host, user, database, port] = process.argv;
@@ -39,7 +38,6 @@ const BASE = 'c:/Users/marti/Desktop/TRABAJO/PROYECTOS/COMMUNITY_DATA/BASE DE DA
 const CSV_JULY = `${BASE}/credenciales_migrados_db_community_data_prod.csv`;
 const CSV_AUG = `${BASE}/credenciales_migrados_db_community_data_prod_2026-08-06.csv`;
 const CSV_OUT = `${BASE}/credenciales_migrados_db_community_data_prod_COMPLETO.csv`;
-const DEFAULT_PASSWORD = 'bienestarcommunity';
 
 // ---------------------------------------------------------------------------
 // Detector de typos — MISMAS reglas que email-typo.util.ts del frontend
@@ -165,7 +163,7 @@ const toSqlDate = (v) => {
   const [regs] = await c.query(
     `SELECT r.id AS reg_id, r.registration_role, r.contact_email, r.status,
             u.id AS user_id, u.username, u.email, u.firstname, u.lastname, u.phone,
-            u.date_of_birth, u.zipcode, u.language, u.reset_password, u.password AS password_hash,
+            u.date_of_birth, u.zipcode, u.language, u.reset_password,
             u.enabled AS user_enabled, u.gender_id, u.ethnicity_id
      FROM health_event_registration r
      INNER JOIN user u ON u.id = r.user_id
@@ -225,8 +223,7 @@ const toSqlDate = (v) => {
     if (!sendTo) continue;
 
     const language = reg.language === 'es' ? 'es' : 'en';
-    const hasDefaultPassword = reg.reset_password === 'Y' && bcryptjs.compareSync(DEFAULT_PASSWORD, reg.password_hash || '');
-    const credentials = hasDefaultPassword ? { username: reg.username, password: DEFAULT_PASSWORD } : null;
+    const credentials = reg.reset_password === 'Y' ? { username: reg.username } : null;
 
     // 2c. bienvenida
     if (reg.registration_role === 'beneficiary') {
@@ -254,7 +251,7 @@ const toSqlDate = (v) => {
         credentials
       });
       emailsSent++;
-      log(`  EMAIL beneficiary -> ${sendTo}${credentials ? ' (con credenciales)' : ''}`);
+      log(`  EMAIL beneficiary -> ${sendTo}${credentials ? ' (con nombre de usuario)' : ''}`);
     } else if (reg.registration_role === 'volunteer') {
       if (credentials) {
         await emailModule.sendHealthEventVolunteerCredentials({
@@ -263,7 +260,6 @@ const toSqlDate = (v) => {
           eventNameEn: event.name_en,
           eventNameEs: event.name_es,
           username: reg.username,
-          password: DEFAULT_PASSWORD,
           pendingApproval: reg.user_enabled === 'N'
         });
         emailsSent++;
@@ -335,7 +331,7 @@ const toSqlDate = (v) => {
       }
       outLines.push([
         `"${String(row.full_name || '').replace(/"/g, '""')}"`,
-        username, loginEmail, contactEmail, row.password || '',
+        username, loginEmail, contactEmail, '',
         row.existing_account || 'no', row.dates || '', row.batch
       ].join(','));
     }

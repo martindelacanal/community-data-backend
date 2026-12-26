@@ -1,5 +1,6 @@
 'use strict';
 const crypto = require('node:crypto');
+const { temporaryPassword } = require('../utils/temporaryPassword');
 const { createRecoveryLimiter, isStaffRecoveryRole, RecoveryError } = require('../services/staffPasswordRecovery');
 
 function normalizeIdentifier(value) {
@@ -67,8 +68,8 @@ function createPasswordRecoveryHandler({ pool, bcrypt, logger, staffRecovery, cl
       if (account.role !== 'beneficiary') return res.status(401).json('Unauthorized');
 
       // Preserve the response used by already installed mobile releases.
-      const password = 'bienestar';
-      const passwordHash = await bcrypt.hash(password, 8);
+      const password = temporaryPassword();
+      const passwordHash = await bcrypt.hash(password, 10);
       const [result] = await pool.query(
         `UPDATE user u INNER JOIN role r ON r.id = u.role_id
          SET u.password = ?, u.reset_password = 'Y'

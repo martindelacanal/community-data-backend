@@ -228,7 +228,8 @@ test('public registration copies mapped answers into the new account profile wit
     assert.equal(registered3.status, 200, JSON.stringify(registered3.body));
     assert.equal(user3.username, `maria${user3.id}`);
     assert.equal(registered3.body.credentials.username, user3.username);
-    assert.equal(registered3.body.credentials.password, 'bienestar');
+    assert.match(registered3.body.credentials.password, /^[A-Za-z0-9]{18}$/);
+    assert.equal(registered3.body.reset_password, 'Y');
     assert.ok(registered3.body.token, 'session is issued after the generated account commits');
     const pendingResponse = await fetch(`${baseUrl}/api/health-events/${fixture.eventId}/pending-questions`, {
       headers: { authorization: `Bearer ${registered3.body.token}` }

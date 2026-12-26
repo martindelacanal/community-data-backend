@@ -11,6 +11,10 @@ function poolConfig(env = {}) {
   vm.runInNewContext(source, {
     process: { env }, module: { exports: {} }, console,
     require(name) {
+      if (name === './databaseTransport') {
+        const { databaseTransport } = require('./databaseTransport');
+        return { databaseTransport: host => databaseTransport(host, env) };
+      }
       assert.equal(name, 'mysql2');
       return { createPool(config) { options = config; return { on() {} }; } };
     }
@@ -19,7 +23,9 @@ function poolConfig(env = {}) {
 }
 
 test('production pool reserves database capacity and bounds waiting requests', () => {
-  const config = poolConfig();
+  const config = poolConfig({ DB_HOST: 'example.us-east-1.rds.amazonaws.com' });
+  assert.equal(config.ssl.rejectUnauthorized, true);
+  assert.equal(config.ssl.verifyIdentity, true);
   assert.equal(config.connectionLimit, 15);
   assert.equal(config.queueLimit, 100);
   assert.equal(config.maxIdle, 5);

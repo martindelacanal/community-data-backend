@@ -1,7 +1,7 @@
 'use strict';
 
 const express = require('express');
-const DEFAULT_BENEFICIARY_PASSWORD = 'bienestar';
+const { temporaryPassword } = require('../utils/temporaryPassword');
 
 /** A deliberately narrow support surface: no staff data or account editing. */
 function createDeliveryBeneficiariesRouter(database, bcrypt) {
@@ -59,7 +59,8 @@ function createDeliveryBeneficiariesRouter(database, bcrypt) {
     const id = Number(req.params.id);
     if (!Number.isSafeInteger(id) || id <= 0) return res.sendStatus(400);
     try {
-      const hash = await bcrypt.hash(DEFAULT_BENEFICIARY_PASSWORD, 8);
+      const password = temporaryPassword();
+      const hash = await bcrypt.hash(password, 10);
       // Re-check the role atomically at write time, including when a caller
       // supplies an ID that never appeared in a search result.
       const [result] = await db.query(
@@ -69,7 +70,7 @@ function createDeliveryBeneficiariesRouter(database, bcrypt) {
         [hash, id]
       );
       if (!result.affectedRows) return res.sendStatus(404);
-      res.json({ password: DEFAULT_BENEFICIARY_PASSWORD });
+      res.set('Cache-Control', 'no-store').json({ password });
     } catch (error) {
       res.status(500).json({ error: 'beneficiary_password_reset_failed' });
     }
@@ -77,4 +78,4 @@ function createDeliveryBeneficiariesRouter(database, bcrypt) {
   return router;
 }
 
-module.exports = { createDeliveryBeneficiariesRouter, DEFAULT_BENEFICIARY_PASSWORD };
+module.exports = { createDeliveryBeneficiariesRouter };

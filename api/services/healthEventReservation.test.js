@@ -224,7 +224,8 @@ test('queue sends individualized bilingual details, retries temporary failures a
     if (sql.includes('SET claim_id = ?')) return [{ affectedRows: canClaim ? 1 : 0 }];
     if (sql.includes('FROM health_event_registration r JOIN user')) return [active ? [{
       id: 7, reservation_version: 1, contact_email: 'self@example.org', name_es: 'Clínica', preferred_language: preferredLanguage,
-      enabled: 'Y', timezone: 'America/Los_Angeles', end_date: endDate
+      enabled: 'Y', timezone: 'America/Los_Angeles', end_date: endDate,
+      username: 'sample', reset_password: 'Y'
     }] : []];
     if (sql.includes('FROM health_event_appointment') || sql.includes('FROM health_event_registration_date')) return [[]];
     if (sql.includes('SET state = ?')) { finalState = args[0]; return [{}]; }
@@ -238,6 +239,12 @@ test('queue sends individualized bilingual details, retries temporary failures a
     assert.match(mail.manageUrl, /lang=es#7\.1\./);
   }, logger);
   assert.equal(finalState, 'sent');
+  job.include_default_login = 1;
+  await processDueConfirmations(db, async mail => {
+    assert.deepEqual(mail.credentials, { username: 'sample' });
+  }, logger);
+  assert.equal(finalState, 'sent');
+  job.include_default_login = 0;
   preferredLanguage = 'en';
   let confirmation;
   await processDueConfirmations(db, async mail => { confirmation = mail; }, logger);

@@ -15,8 +15,7 @@
  *     (días, turnos, respuestas no respondidas). No pisa respuestas.
  *   - Usuario sin registración            -> registración + respuestas
  *     completas (conserva su contraseña).
- *   - Sin usuario                         -> usuario nuevo con contraseña
- *     'bienestarcommunity' + registración completa.
+ *   - Sin usuario -> usuario nuevo con contraseña temporal única y registración completa.
  *
  * El CSV de credenciales lista SOLO a las personas procesadas en esta corrida
  * (registración nueva), no a las ya importadas.
@@ -26,8 +25,10 @@
  */
 const fs = require('fs');
 const XLSX = require('xlsx');
-const mysql = require('mysql2/promise');
+const mysql = require('./mysql');
 const bcryptjs = require('bcryptjs');
+const { temporaryPassword } = require('../api/utils/temporaryPassword');
+const { credentialExportPassword, writeCredentialExport } = require('./importCredentials');
 
 const [, , host, user, database, port] = process.argv;
 const password = process.env.PW;
@@ -42,7 +43,8 @@ const BASE = 'c:/Users/marti/Desktop/TRABAJO/PROYECTOS/COMMUNITY_DATA/BASE DE DA
 const SOURCE_XLSX = `${BASE}/D5_Community_Health_Clinic_Regi2026-08-06_01_38_20.xlsx`;
 const PARSED_JSON = `${BASE}/registrants_parsed_2026-08-06.json`;
 const OUTPUT_CSV = `${BASE}/credenciales_migrados_${database}_${host === 'localhost' ? 'dev' : 'prod'}_2026-08-06${DRY_RUN ? '.dryrun' : ''}.csv`;
-const DEFAULT_PASSWORD = 'bienestarcommunity';
+// Set IMPORT_CREDENTIALS_PASSWORD privately before a live import.
+const archivePassword = DRY_RUN ? null : credentialExportPassword();
 const EXTERNAL_REF_PREFIX = 'jotform20260806';
 
 const norm = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
@@ -262,6 +264,7 @@ function parseWorkbook() {
     let userId = null;
     let username = null;
     let assignedEmail = null;
+    let issuedPassword = null;
     let matchedExisting = false;
     let matchedBy = null;
 
@@ -354,7 +357,8 @@ function parseWorkbook() {
       if (email) usedEmails.add(email);
 
       if (!DRY_RUN) {
-        const passwordHash = await bcryptjs.hash(DEFAULT_PASSWORD, 8);
+        issuedPassword = temporaryPassword();
+        const passwordHash = await bcryptjs.hash(issuedPassword, 10);
         const [ins] = await c.query(
           'INSERT INTO user(username, password, email, role_id, client_id, firstname, lastname, date_of_birth, phone, \
             zipcode, first_location_id, location_id, household_size, language, legal_consent_accepted, \
@@ -527,6 +531,7 @@ function parseWorkbook() {
         email: assignedEmail || '',
         contact: email || '',
         matched: matchedExisting,
+        temporaryPassword: issuedPassword,
         matchedBy,
         dates: person.rows.map(r => dateFromAttend(r.date_attend)).filter(Boolean).join(' + ')
       });
@@ -538,11 +543,13 @@ function parseWorkbook() {
   for (const cred of credentials) {
     csvLines.push([
       `"${cred.name.replace(/"/g, '""')}"`, cred.username, cred.email, cred.contact,
-      cred.matched ? '(kept their current password)' : DEFAULT_PASSWORD,
+      '', // Passwords go only in the protected ZIP.
       cred.matched ? 'yes' : 'no', cred.dates || ''
     ].join(','));
   }
-  fs.writeFileSync(OUTPUT_CSV, '\ufeff' + csvLines.join('\n'), 'utf8');
+  const archive = await writeCredentialExport(OUTPUT_CSV, credentials, archivePassword);
+  if (archive) log(`Protected temporary passwords: ${archive}`);
+  fs.writeFileSync(OUTPUT_CSV, '\ufeff' + csvLines.join('\n'), { encoding: 'utf8', mode: 0o600 });
 
   log(`${DRY_RUN ? 'DRY-RUN' : 'DONE'} — nuevos usuarios=${createdUsers}, registraciones nuevas de usuarios existentes=${newRegsExistingUsers}, personas ya registradas (merge, no CSV)=${mergedExisting}`);
   if (!DRY_RUN) log(`agregado: turnos=${appointmentsBooked}, días=${datesAdded}, respuestas=${answersAdded}`);

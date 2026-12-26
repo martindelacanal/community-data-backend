@@ -1,11 +1,7 @@
 const nodemailer = require("nodemailer");
-const archiver = require('archiver');
-
-const archiverZipEncrypted = require("archiver-zip-encrypted");
+const { encryptedArchive } = require('../utils/encryptedArchive');
 const moment = require('moment-timezone');
 
-// Registrar el formato zip-encrypted
-archiver.registerFormat('zip-encrypted', archiverZipEncrypted);
 const { parse } = require('csv-parse/sync');
 
 // Configuración del transporte de nodemailer
@@ -19,33 +15,15 @@ const transporter = nodemailer.createTransport({
 });
 
 async function createPasswordProtectedZipExcel(excelRawData, excelNewRegistrations, summaryObject, excelAllNewRegistrations, password, extraZipFiles = []) {
-  return new Promise((resolve, reject) => {
-    const archive = archiver.create('zip-encrypted', {
-      zlib: { level: 9 },
-      encryptionMethod: 'aes256',
-      password: password
-    });
-
-    const buffers = [];
-    archive.on('data', data => buffers.push(data));
-    archive.on('end', () => resolve(Buffer.concat(buffers)));
-    archive.on('error', err => reject(err));
-
-    archive.append(excelRawData, { name: 'raw-data.xlsx' });
-    archive.append(excelNewRegistrations, { name: 'new-registrations-without-health-insurance.xlsx' });
-    archive.append(excelAllNewRegistrations, { name: 'new-registrations.xlsx' });
-    archive.append(summaryObject.excelBuffer, { name: 'summary.xlsx' });
-
-    if (Array.isArray(extraZipFiles)) {
-      extraZipFiles.forEach(file => {
-        if (file && file.name && file.content !== undefined && file.content !== null) {
-          archive.append(file.content, { name: file.name });
-        }
-      });
-    }
-
-    archive.finalize();
-  });
+  const extra = Array.isArray(extraZipFiles)
+    ? extraZipFiles.filter(file => file?.name && file.content != null) : [];
+  return encryptedArchive([
+    { name: 'raw-data.xlsx', content: excelRawData },
+    { name: 'new-registrations-without-health-insurance.xlsx', content: excelNewRegistrations },
+    { name: 'new-registrations.xlsx', content: excelAllNewRegistrations },
+    { name: 'summary.xlsx', content: summaryObject.excelBuffer },
+    ...extra
+  ], password);
 }
 
 function reportMailResult(emails, info, transportError) {
@@ -966,10 +944,9 @@ const HEALTH_VOLUNTEER_CREDENTIALS_I18N = {
     title: 'Welcome, volunteer!',
     intro: (eventName) => `Thank you for registering as a volunteer for <strong>${eventName}</strong>. An account was created for you in the Bienestar Community system — you will use it on the day of the event to scan participants at your assigned service point.`,
     usernameLabel: 'Username',
-    passwordLabel: 'Password',
     loginHint: 'Sign in at',
-    keepSafe: 'Please keep these credentials safe. You can change your password from My Account after signing in.',
-    pendingApproval: 'Your request is pending review: you will be able to sign in with these credentials once our team approves your volunteer application. We will be in touch soon!',
+    keepSafe: 'Use the temporary password from your registration. If you need a password, use the password recovery option on the sign-in screen once your account is approved.',
+    pendingApproval: 'Your application is under review. You can sign in once our team approves it.',
     footer: 'Bienestar is Wellbeing — Community Health Events'
   },
   es: {
@@ -977,15 +954,14 @@ const HEALTH_VOLUNTEER_CREDENTIALS_I18N = {
     title: '¡Bienvenido/a, voluntario/a!',
     intro: (eventName) => `Gracias por registrarte como voluntario/a para <strong>${eventName}</strong>. Se creó una cuenta para ti en el sistema de Bienestar Community: la usarás el día del evento para escanear participantes en tu punto de servicio asignado.`,
     usernameLabel: 'Usuario',
-    passwordLabel: 'Contraseña',
     loginHint: 'Inicia sesión en',
-    keepSafe: 'Guarda estas credenciales en un lugar seguro. Puedes cambiar tu contraseña desde Mi Cuenta después de iniciar sesión.',
-    pendingApproval: 'Tu solicitud está pendiente de revisión: podrás iniciar sesión con estas credenciales cuando nuestro equipo apruebe tu solicitud de voluntariado. ¡Te contactaremos pronto!',
+    keepSafe: 'Usa la contraseña temporal que recibiste al registrarte. Si necesitas una nueva, usa la opción de recuperar contraseña al iniciar sesión una vez aprobada tu cuenta.',
+    pendingApproval: 'Tu solicitud está en revisión. Podrás iniciar sesión cuando nuestro equipo la apruebe.',
     footer: 'Bienestar is Wellbeing — Eventos Comunitarios de Salud'
   }
 };
 
-async function sendHealthEventVolunteerCredentials({ to, language, eventNameEn, eventNameEs, username, password, pendingApproval = false }) {
+async function sendHealthEventVolunteerCredentials({ to, language, eventNameEn, eventNameEs, username, pendingApproval = false }) {
   try {
     const lang = language === 'es' ? 'es' : 'en';
     const t = HEALTH_VOLUNTEER_CREDENTIALS_I18N[lang];
@@ -1000,12 +976,10 @@ async function sendHealthEventVolunteerCredentials({ to, language, eventNameEn, 
             <h1 style="margin:0;color:${B.rose};font-size:24px;">${t.title}</h1>
           </div>
           <div style="padding:24px;">
-            <p style="margin:0 0 16px;font-size:15px;line-height:1.5;">${t.intro(eventName)}</p>
+            <p style="margin:0 0 16px;font-size:15px;line-height:1.5;">${t.intro(escapeHtmlValue(eventName))}</p>
             <div style="background:${B.pageBg};border:2px solid ${B.border};border-radius:10px;padding:16px 20px;margin:0 0 16px;">
               <p style="margin:0 0 8px;font-size:14px;"><strong>${t.usernameLabel}:</strong>
-                <span style="font-family:monospace;font-size:16px;color:${B.rose};">${username}</span></p>
-              <p style="margin:0;font-size:14px;"><strong>${t.passwordLabel}:</strong>
-                <span style="font-family:monospace;font-size:16px;color:${B.rose};">${password}</span></p>
+                <span style="font-family:monospace;font-size:16px;color:${B.rose};">${escapeHtmlValue(username)}</span></p>
             </div>
             ${pendingApproval ? `<div style="background:#fff7e6;border:2px solid #f0c36d;border-radius:10px;padding:12px 16px;margin:0 0 16px;">
               <p style="margin:0;font-size:14px;color:#8a5a00;">${t.pendingApproval}</p>
@@ -1018,7 +992,7 @@ async function sendHealthEventVolunteerCredentials({ to, language, eventNameEn, 
         </div>
       </div>`;
     const text = `${t.title}\n\n${t.intro(eventName).replace(/<[^>]+>/g, '')}\n\n` +
-      `${t.usernameLabel}: ${username}\n${t.passwordLabel}: ${password}\n\n` +
+      `${t.usernameLabel}: ${username}\n\n` +
       (pendingApproval ? `${t.pendingApproval}\n\n` : '') +
       `${t.loginHint}: ${loginUrl}\n\n${t.keepSafe}\n` +
       buildAppDownloadSectionText(lang);
@@ -1031,7 +1005,7 @@ async function sendHealthEventVolunteerCredentials({ to, language, eventNameEn, 
       html
     });
   } catch (error) {
-    console.log('Error sending health event volunteer credentials email:', error);
+    console.error('Volunteer welcome email failed', error.code || error.name);
   }
 }
 
@@ -1126,9 +1100,8 @@ const HEALTH_BENEFICIARY_CONFIRMATION_I18N = {
     qrHint: 'On the day of the event, sign in with your account from our app or website and show your QR code at the entrance — that\'s your ticket to every service.',
     familyHint: 'Important: each person needs their own registration and QR code — including children. A QR code only admits the person it belongs to, so please register every family member individually.',
     credentialsTitle: 'Your sign-in details',
-    credentialsHint: 'Use them to sign in from our app or website. You will be asked to choose your own password the first time you sign in.',
+    credentialsHint: 'Sign in with the temporary password shown at registration. If you did not save it, use the password recovery option on the sign-in screen.',
     usernameLabel: 'Username',
-    passwordLabel: 'Password',
     footer: 'Questions? Just reply to this email — we are happy to help. With love, the Bienestar Community team.'
   },
   es: {
@@ -1145,9 +1118,8 @@ const HEALTH_BENEFICIARY_CONFIRMATION_I18N = {
     qrHint: 'El día del evento, inicia sesión con tu cuenta desde nuestra app o el sitio web y muestra tu código QR en la entrada: es tu pase para todos los servicios.',
     familyHint: 'Importante: cada persona necesita su propio registro y código QR, incluidos los niños. Un código QR solo admite a la persona a la que pertenece; registra individualmente a cada integrante de tu familia.',
     credentialsTitle: 'Tus datos para iniciar sesión',
-    credentialsHint: 'Úsalos para iniciar sesión desde nuestra app o el sitio web. La primera vez que inicies sesión te pediremos que elijas tu propia contraseña.',
+    credentialsHint: 'Usa la contraseña temporal que viste al registrarte. Si no la guardaste, usa la opción de recuperar contraseña al iniciar sesión.',
     usernameLabel: 'Usuario',
-    passwordLabel: 'Contraseña',
     footer: '¿Preguntas? Simplemente responde a este correo, estamos para ayudarte. Con cariño, el equipo de Bienestar Community.'
   }
 };
@@ -1230,15 +1202,13 @@ function buildHealthBeneficiaryConfirmationContent({
       ${manageUrl ? `<p style="margin:0 0 20px;"><a style="font-weight:700;color:#145a64;" href="${escapeHtmlValue(manageUrl)}">${manageLabel}</a></p>` : ''}
       <p style="margin:0 0 4px 0;font-family:'Quicksand',Helvetica,Arial,sans-serif;font-size:14px;line-height:1.7;color:#5c6a6a;">${escapeHtmlValue(t.qrHint)}</p>
       <p style="margin:0 0 4px 0;font-family:'Quicksand',Helvetica,Arial,sans-serif;font-size:14px;line-height:1.7;color:#5c6a6a;font-weight:600;">${escapeHtmlValue(t.familyHint)}</p>
-      ${credentials && credentials.username && credentials.password ? `
+      ${credentials?.username ? `
       <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:16px 0 0 0;">
         <tr>
           <td style="background:${B.pageBg};border:2px solid ${B.border};border-radius:12px;padding:16px 20px;">
             <p style="margin:0 0 4px 0;font-family:'Quicksand',Helvetica,Arial,sans-serif;font-size:13px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;color:${B.sky};">${escapeHtmlValue(t.credentialsTitle)}</p>
             <p style="margin:0 0 6px 0;font-family:'Quicksand',Helvetica,Arial,sans-serif;font-size:14px;color:${B.textDark};"><strong>${escapeHtmlValue(t.usernameLabel)}:</strong>
               <span style="font-family:monospace;font-size:16px;color:${B.rose};">${escapeHtmlValue(credentials.username)}</span></p>
-            <p style="margin:0 0 8px 0;font-family:'Quicksand',Helvetica,Arial,sans-serif;font-size:14px;color:${B.textDark};"><strong>${escapeHtmlValue(t.passwordLabel)}:</strong>
-              <span style="font-family:monospace;font-size:16px;color:${B.rose};">${escapeHtmlValue(credentials.password)}</span></p>
             <p style="margin:0;font-family:'Quicksand',Helvetica,Arial,sans-serif;font-size:12px;line-height:1.6;color:#7c8a8a;">${escapeHtmlValue(t.credentialsHint)}</p>
           </td>
         </tr>
@@ -1265,8 +1235,8 @@ function buildHealthBeneficiaryConfirmationContent({
     if (manageUrl) text += `\n${manageLabel}: ${manageUrl}\n`;
     text += `\n${t.qrHint}\n`;
     text += `\n${t.familyHint}\n`;
-    if (credentials && credentials.username && credentials.password) {
-      text += `\n${t.credentialsTitle}\n${t.usernameLabel}: ${credentials.username}\n${t.passwordLabel}: ${credentials.password}\n${t.credentialsHint}\n`;
+    if (credentials?.username) {
+      text += `\n${t.credentialsTitle}\n${t.usernameLabel}: ${credentials.username}\n${t.credentialsHint}\n`;
     }
     text += buildAppDownloadSectionText(lang);
     text += `\n${t.footer}\n`;
