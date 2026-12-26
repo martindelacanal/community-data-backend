@@ -50,6 +50,7 @@ const {
 } = require('../services/interactionMetrics');
 const { resolveInteractionGeoFromIp } = require('../services/interactionGeo');
 const { createBoundedAsyncCache } = require('../services/boundedAsyncCache');
+const { resourceClock, openResourceFilter, calculateCurrentStatus } = require('../services/resourceHours');
 const {
   getParticipantRegisterSummary: getSharedParticipantRegisterSummary
 } = require('../services/participantRegistrationMetrics');
@@ -324,6 +325,7 @@ router.post('/signin', (req, res) => {
 
   const email = req.body.email || null;
   const password = req.body.password || null;
+  if (typeof email !== 'string' || typeof password !== 'string') return res.status(401).send();
 
   mysqlConnection.query('SELECT user.id, \
                                   user.firstname, \
@@ -342,7 +344,7 @@ router.post('/signin', (req, res) => {
                                   user.creation_date AS restore_creation_date\
                                   FROM user \
                                   INNER JOIN role ON role.id = user.role_id \
-                                  WHERE user.email = ? or user.username = ? or (user.phone = ? AND user.phone IS NOT NULL) \
+                                  WHERE (user.email = ? OR user.username = ? OR user.phone = ?) \
                                   AND user.enabled = "Y" \
                                   order by user.id DESC',
     [email, email, email],
@@ -5590,7 +5592,7 @@ router.get('/userName/exists/search', async (req, res) => {
 router.get('/phone/exists/search', async (req, res) => {
   const phone = req.query.phone || null;
   try {
-    if (phone) {
+    if (typeof phone === 'string' && phone) {
       const [rows] = await mysqlConnection.promise().query('select id, \
                                                             firstname, \
                                                             lastname, \
@@ -5614,7 +5616,7 @@ router.get('/phone/exists/search', async (req, res) => {
 router.get('/email/exists/search', async (req, res) => {
   const email = req.query.email || null;
   try {
-    if (email) {
+    if (typeof email === 'string' && email) {
       const [rows] = await mysqlConnection.promise().query('select email from user where email = ?', [email]);
       if (rows.length > 0) {
         res.json(true);
@@ -23829,7 +23831,7 @@ router.put('/mailchimp/error/enable-disable/:id', verifyToken, async (req, res) 
 // Article management routes
 // --------------------------------------------------------
 // In-memory cache for signed URLs
-const signedUrlCache = new Map();
+const signedUrlCache = createBoundedAsyncCache({ maxEntries: 4096, maxBytes: 4 * 1024 * 1024 });
 const CACHE_DURATION = 30 * 60 * 1000; // 30 minutes in milliseconds
 
 // Multer configuration for article images
@@ -24266,60 +24268,27 @@ async function getSignedUrlsForImages(s3Keys, expiresIn = 3600) {
   }
 
   const uniqueKeys = Array.from(new Set(normalizedKeys));
-  const uniqueUrls = await Promise.all(uniqueKeys.map((s3Key) => getSignedUrlForImage(s3Key, expiresIn)));
   const urlMap = new Map();
-
-  uniqueKeys.forEach((key, index) => {
-    urlMap.set(key, uniqueUrls[index] || null);
-  });
+  // Large maps can need thousands of signatures after a process restart.
+  for (let i = 0; i < uniqueKeys.length; i += 32) {
+    await Promise.all(uniqueKeys.slice(i, i + 32).map(async key => {
+      urlMap.set(key, await getSignedUrlForImage(key, expiresIn));
+    }));
+  }
 
   return s3Keys.map((s3Key) => (s3Key ? (urlMap.get(s3Key) || null) : null));
 }
 
-// Helper function to generate signed URL for S3 object with caching
+// Share concurrent signatures. A failed request must not cache a missing image.
 async function getSignedUrlForImage(s3Key, expiresIn = 3600) {
   try {
-    const cacheKey = `${s3Key}_${expiresIn}`;
-    const now = Date.now();
-
-    // Check cache first
-    const cached = signedUrlCache.get(cacheKey);
-    if (cached && (now - cached.timestamp) < CACHE_DURATION) {
-      return cached.url;
-    }
-
-    const command = new GetObjectCommand({
-      Bucket: bucketName,
-      Key: s3Key,
-    });
-
-    const signedUrl = await getSignedUrl(s3, command, { expiresIn });
-
-    // Cache the result
-    signedUrlCache.set(cacheKey, {
-      url: signedUrl,
-      timestamp: now
-    });
-
-    // Clean old cache entries periodically
-    if (signedUrlCache.size > 1000) {
-      cleanExpiredCache();
-    }
-
-    return signedUrl;
+    const ttlMs = Math.min(CACHE_DURATION, (expiresIn - 60) * 1000);
+    return await signedUrlCache.getOrCompute(`${expiresIn}:${s3Key}`, ttlMs, () =>
+      getSignedUrl(s3, new GetObjectCommand({ Bucket: bucketName, Key: s3Key }), { expiresIn })
+    );
   } catch (error) {
     logger.error(`Error generating signed URL for ${s3Key}:`, error);
     return null;
-  }
-}
-
-// Helper function to clean expired cache entries
-function cleanExpiredCache() {
-  const now = Date.now();
-  for (const [key, value] of signedUrlCache.entries()) {
-    if ((now - value.timestamp) >= CACHE_DURATION) {
-      signedUrlCache.delete(key);
-    }
   }
 }
 
@@ -25124,6 +25093,11 @@ router.get('/article/volunteer-gallery', async (req, res) => {
 router.get('/article/public', async (req, res) => {
   try {
     const { language = 'en', page = 1, limit = 6, filterId, categoryId } = req.query;
+    if ([page, limit, filterId, categoryId].some(value => value !== undefined &&
+        (!['number', 'string'].includes(typeof value) || !/^[1-9]\d*$/.test(String(value)) || !Number.isSafeInteger(Number(value)))) ||
+        Number(limit) > 100 || !Number.isSafeInteger(Number(page) * Number(limit))) {
+      return res.status(400).json({ error: 'Invalid public article parameters' });
+    }
     const offset = (parseInt(page) - 1) * parseInt(limit);
 
     // Validate language parameter
@@ -28876,10 +28850,17 @@ function getCalendarToday() {
 // - pageSize: number of items per page
 router.get('/calendar/events', async (req, res) => {
   try {
-    const { fromToday, daysLimit, month, year, location_id, date, lang = 'en', language: languageParam, page, pageSize } = req.query;
+    const { fromToday, daysLimit, month, year, location_id, date, page, pageSize } = req.query;
 
-    // Validate language parameter
-    const language = ['en', 'es'].includes(languageParam) ? languageParam : (['en', 'es'].includes(lang) ? lang : 'en');
+    // MySQL DATE values are Pacific calendar days, never instants.
+    if ((location_id && !/^[1-9]\d*$/.test(String(location_id))) ||
+        (date && (typeof date !== 'string' || !moment(date, 'YYYY-MM-DD', true).isValid())) ||
+        (daysLimit !== undefined && !/^[1-9]\d{0,3}$/.test(String(daysLimit))) ||
+        (month && !/^(0?[1-9]|1[0-2])$/.test(String(month))) ||
+        (year && !/^[1-9]\d{3}$/.test(String(year))) ||
+        [location_id, daysLimit, month, year, page, pageSize].some(v => v !== undefined && typeof v !== 'string')) {
+      return res.status(400).json({ error: 'Invalid calendar parameters' });
+    }
 
     // Check if pagination parameters are provided
     const usePagination = page !== undefined || pageSize !== undefined;
@@ -28893,17 +28874,17 @@ router.get('/calendar/events', async (req, res) => {
         });
       }
 
-      const pageNum = parseInt(page);
-      const pageSizeNum = parseInt(pageSize);
+      const pageNum = Number(page);
+      const pageSizeNum = Number(pageSize);
 
-      if (isNaN(pageNum) || pageNum < 1) {
+      if (!Number.isSafeInteger(pageNum) || !Number.isSafeInteger(pageNum * pageSizeNum) || pageNum < 1) {
         return res.status(400).json({
           error: 'Bad Request',
           message: 'page must be a positive integer (>= 1)'
         });
       }
 
-      if (isNaN(pageSizeNum) || pageSizeNum < 1) {
+      if (!Number.isSafeInteger(pageSizeNum) || pageSizeNum < 1) {
         return res.status(400).json({
           error: 'Bad Request',
           message: 'pageSize must be a positive integer (>= 1)'
@@ -28929,7 +28910,7 @@ router.get('/calendar/events', async (req, res) => {
 
     // Filter by exact date if provided
     if (date) {
-      whereConditions.push('DATE(ce.date) = ?');
+      whereConditions.push('ce.date = ?');
       queryParams.push(date);
     }
 
@@ -28944,7 +28925,7 @@ router.get('/calendar/events', async (req, res) => {
         // First, get distinct dates with events from today onwards
         const whereClause = whereConditions.join(' AND ');
         const distinctDatesQuery = `
-          SELECT DISTINCT DATE(ce.date) as event_date
+          SELECT DISTINCT ce.date as event_date
           FROM calendar_event ce
           INNER JOIN location l ON ce.location_id = l.id
           WHERE ${whereClause}
@@ -28962,8 +28943,8 @@ router.get('/calendar/events', async (req, res) => {
             return res.json({
               events: [],
               total: 0,
-              page: parseInt(page),
-              pageSize: parseInt(pageSize),
+              page: Number(page),
+              pageSize: Number(pageSize),
               totalPages: 0
             });
           }
@@ -28979,22 +28960,10 @@ router.get('/calendar/events', async (req, res) => {
       }
     }
     // Filter by specific month and year (calendar pagination)
-    else if (month && year) {
-      const monthNum = parseInt(month);
-      const yearNum = parseInt(year);
-
-      if (monthNum < 1 || monthNum > 12) {
-        return res.status(400).json('Invalid month. Must be between 1 and 12');
-      }
-
-      whereConditions.push('MONTH(ce.date) = ? AND YEAR(ce.date) = ?');
-      queryParams.push(monthNum, yearNum);
-    }
-    // Filter by only year if provided without month
-    else if (year && !month) {
-      const yearNum = parseInt(year);
-      whereConditions.push('YEAR(ce.date) = ?');
-      queryParams.push(yearNum);
+    else if (year) {
+      const firstDay = year + '-' + (month || '1').padStart(2, '0') + '-01';
+      whereConditions.push('ce.date BETWEEN ? AND ?');
+      queryParams.push(firstDay, month ? moment.utc(firstDay).endOf('month').format('YYYY-MM-DD') : year + '-12-31');
     }
 
     const whereClause = whereConditions.join(' AND ');
@@ -29012,8 +28981,8 @@ router.get('/calendar/events', async (req, res) => {
       const total = countResult[0].total;
 
       // Calculate pagination
-      const pageNum = parseInt(page);
-      const pageSizeNum = parseInt(pageSize);
+      const pageNum = Number(page);
+      const pageSizeNum = Number(pageSize);
       const offset = (pageNum - 1) * pageSizeNum;
       const totalPages = Math.ceil(total / pageSizeNum);
 
@@ -29040,7 +29009,7 @@ router.get('/calendar/events', async (req, res) => {
         INNER JOIN location l ON ce.location_id = l.id
         LEFT JOIN client c ON ce.client_id = c.id
         WHERE ${whereClause}
-        ORDER BY ce.date DESC, ce.time DESC
+        ORDER BY ce.date DESC, ce.time DESC, ce.id DESC
         LIMIT ? OFFSET ?`,
         [...queryParams, pageSizeNum, offset]
       );
@@ -29076,7 +29045,7 @@ router.get('/calendar/events', async (req, res) => {
         INNER JOIN location l ON ce.location_id = l.id
         LEFT JOIN client c ON ce.client_id = c.id
         WHERE ${whereClause}
-        ORDER BY ce.date ASC, ce.time ASC`,
+        ORDER BY ce.date ASC, ce.time ASC, ce.id ASC`,
         queryParams
       );
 
@@ -29575,9 +29544,10 @@ router.get('/search', async (req, res) => {
         }
       });
 
+      const clock = resourceClock();
       trustedResourcesFormatted = trustedResources.map(resource => {
         const schedules = schedulesMap.get(resource.id) || [];
-        const status = calculateCurrentStatus(schedules, language);
+        const status = calculateCurrentStatus(schedules, language, clock);
         const filters = (filtersMap.get(resource.id) || []).map(f =>
           language === 'en' ? f.nameEnglish : f.nameSpanish
         );
@@ -29751,7 +29721,7 @@ async function getServicesForResources(resourceIds) {
 }
 
 // Helper function to get schedules for resources
-async function getSchedulesForResources(resourceIds) {
+async function getSchedulesForResources(resourceIds, clock) {
   if (!resourceIds || resourceIds.length === 0) {
     return new Map();
   }
@@ -29761,8 +29731,9 @@ async function getSchedulesForResources(resourceIds) {
     `SELECT id, resource_id, day_of_week, is_open, open_time, close_time
      FROM resource_schedules
      WHERE resource_id IN (${placeholders})
+       ${clock ? 'AND day_of_week IN (?, ?)' : ''}
      ORDER BY day_of_week`,
-    resourceIds
+    clock ? [...resourceIds, clock.day, clock.previousDay] : resourceIds
   );
 
   const schedulesMap = new Map();
@@ -29851,54 +29822,6 @@ function formatTrustedResourceCoordinates(latitude, longitude) {
   }
 
   return `${latitude},${longitude}`;
-}
-
-// Helper function to calculate current status and today's hours
-function calculateCurrentStatus(schedules, language = 'en') {
-  // Get current time in Los Angeles timezone
-  const nowUTC = new Date();
-  const losAngelesTime = new Date(nowUTC.toLocaleString('en-US', {
-    timeZone: 'America/Los_Angeles'
-  }));
-
-  const currentDay = losAngelesTime.getDay(); // 0-6 (0 = Sunday)
-  const currentTime = losAngelesTime.getHours() * 60 + losAngelesTime.getMinutes(); // minutes since midnight
-
-  const todaySchedule = schedules.find(s => s.dayOfWeek === currentDay);
-
-  if (!todaySchedule || !todaySchedule.isOpen) {
-    return {
-      isOpen: false,
-      currentStatus: language === 'en' ? 'Closed today' : 'Cerrado hoy',
-      todayHours: language === 'en' ? 'Closed' : 'Cerrado'
-    };
-  }
-
-  const [openHour, openMin] = todaySchedule.openTime.split(':').map(Number);
-  const [closeHour, closeMin] = todaySchedule.closeTime.split(':').map(Number);
-  const openTimeMinutes = openHour * 60 + openMin;
-  const closeTimeMinutes = closeHour * 60 + closeMin;
-
-  const isOpen = currentTime >= openTimeMinutes && currentTime <= closeTimeMinutes;
-
-  // Format hours for display (12-hour format)
-  const formatTime = (time) => {
-    const [hour, min] = time.split(':').map(Number);
-    const period = hour >= 12 ? 'PM' : 'AM';
-    const displayHour = hour === 0 ? 12 : hour > 12 ? hour - 12 : hour;
-    return `${displayHour}:${min.toString().padStart(2, '0')} ${period}`;
-  };
-
-  const separator = language === 'en' ? 'to' : 'a';
-  const todayHours = `${formatTime(todaySchedule.openTime)} ${separator} ${formatTime(todaySchedule.closeTime)}`;
-
-  return {
-    isOpen,
-    currentStatus: isOpen
-      ? (language === 'en' ? 'Open now' : 'Abierto ahora')
-      : (language === 'en' ? 'Closed now' : 'Cerrado ahora'),
-    todayHours
-  };
 }
 
 // ============ CATALOG ENDPOINTS ============
@@ -30200,6 +30123,15 @@ router.delete('/trusted-resources/cities/:id', verifyToken, async (req, res) => 
   }
 });
 
+const filterCache = createBoundedAsyncCache({ maxEntries: 2, maxBytes: 256 * 1024 });
+router.use('/trusted-resources', (req, res, next) => {
+  // A resource edit can also change membership of the public category list.
+  if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) {
+    res.once('finish', () => { if (res.statusCode < 400) filterCache.clear(); });
+  }
+  next();
+});
+
 // GET /trusted-resources/filters - Get all filters
 router.get('/trusted-resources/filters', async (req, res) => {
   try {
@@ -30208,22 +30140,23 @@ router.get('/trusted-resources/filters', async (req, res) => {
       ? withResourcesOnly.toLowerCase() === 'true'
       : withResourcesOnly === true;
 
-    const [filters] = await mysqlConnection.promise().query(
-      `SELECT id, name_english, name_spanish, icon_s3_key
-       FROM resource_filters
-       ${withResourcesOnlyBool ? 'WHERE EXISTS (SELECT 1 FROM resource_filter_relations rfr INNER JOIN trusted_resources tr ON tr.id = rfr.resource_id WHERE rfr.filter_id = resource_filters.id AND tr.is_active = 1)' : ''}
-       ORDER BY name_english`
-    );
+    const formattedFilters = await filterCache.getOrCompute(withResourcesOnlyBool, 30000, async () => {
+      const [filters] = await mysqlConnection.promise().query(
+        `SELECT id, name_english, name_spanish, icon_s3_key
+         FROM resource_filters
+         ${withResourcesOnlyBool ? 'WHERE EXISTS (SELECT 1 FROM resource_filter_relations rfr INNER JOIN trusted_resources tr ON tr.id = rfr.resource_id WHERE rfr.filter_id = resource_filters.id AND tr.is_active = 1)' : ''}
+         ORDER BY name_english`
+      );
 
-    const iconUrlMap = await buildCatalogIconUrlMap(filters);
+      const iconUrlMap = await buildCatalogIconUrlMap(filters);
 
-    const formattedFilters = filters.map(filter => ({
-      id: filter.id,
-      nameEnglish: filter.name_english,
-      nameSpanish: filter.name_spanish,
-      iconUrl: filter.icon_s3_key ? iconUrlMap.get(filter.icon_s3_key) || null : null
-    }));
-
+      return filters.map(filter => ({
+        id: filter.id,
+        nameEnglish: filter.name_english,
+        nameSpanish: filter.name_spanish,
+        iconUrl: filter.icon_s3_key ? iconUrlMap.get(filter.icon_s3_key) || null : null
+      }));
+    });
     res.json(formattedFilters);
 
   } catch (err) {
@@ -31443,39 +31376,35 @@ router.get('/trusted-resources/public', async (req, res) => {
     } = req.query;
 
     const lang = ['en', 'es'].includes(language) ? language : 'en';
-    const pageNum = parseInt(page);
-    const pageSizeNum = parseInt(pageSize);
+    const mapOnly = req.query.view === 'map';
+    const clock = resourceClock();
+    const pageNum = Number(page);
+    const pageSizeNum = Number(pageSize);
+    if (!Number.isSafeInteger(pageNum) || pageNum < 1 ||
+        !Number.isSafeInteger(pageSizeNum) || pageSizeNum < 1 || pageSizeNum > 1000 ||
+        !Number.isSafeInteger(pageNum * pageSizeNum) ||
+        [filterIds, priceIds, attributeIds].some(ids => typeof ids !== 'string')) {
+      return res.status(400).json({ error: 'Invalid resource filters or pagination' });
+    }
     const offset = (pageNum - 1) * pageSizeNum;
 
     let whereConditions = ['tr.is_active = 1'];
     let queryParams = [];
 
     // Filter by open now (based on schedules in Los Angeles timezone)
-    let scheduleJoin = '';
     if (openNow === 'true') {
-      scheduleJoin = 'INNER JOIN resource_schedules rs ON rs.resource_id = tr.id';
-
-      const laNow = "CONVERT_TZ(UTC_TIMESTAMP(), '+00:00', 'America/Los_Angeles')";
-      const laDay = `(DAYOFWEEK(${laNow}) - 1)`; // 0 = Sunday, 6 = Saturday
-      const laTime = `TIME(${laNow})`;
-
-      whereConditions.push('rs.is_open = 1');
-      whereConditions.push(`rs.day_of_week = ${laDay}`);
-      whereConditions.push(`(
-        (rs.open_time <= rs.close_time AND ${laTime} BETWEEN rs.open_time AND rs.close_time)
-        OR
-        (rs.open_time > rs.close_time AND (${laTime} >= rs.open_time OR ${laTime} <= rs.close_time))
-      )`);
+      const open = openResourceFilter(clock);
+      whereConditions.push(open.sql);
+      queryParams.push(...open.params);
     }
 
-    // Filter by filter IDs
-    let filterJoin = '';
+    // EXISTS avoids duplicate resources (and sorting DISTINCT on long text).
     if (filterIds && filterIds.trim() !== '') {
       const filterIdArray = filterIds.split(',').map(id => parseInt(id.trim())).filter(id => !isNaN(id));
       if (filterIdArray.length > 0) {
         const filterPlaceholders = filterIdArray.map(() => '?').join(',');
-        filterJoin = `INNER JOIN resource_filter_relations rfr ON tr.id = rfr.resource_id`;
-        whereConditions.push(`rfr.filter_id IN (${filterPlaceholders})`);
+        whereConditions.push(`EXISTS (SELECT 1 FROM resource_filter_relations rfr
+          WHERE rfr.resource_id = tr.id AND rfr.filter_id IN (${filterPlaceholders}))`);
         queryParams.push(...filterIdArray);
       }
     }
@@ -31536,10 +31465,8 @@ router.get('/trusted-resources/public', async (req, res) => {
 
     // Get total count
     const countQuery = `
-      SELECT COUNT(DISTINCT tr.id) as total
+      SELECT COUNT(*) as total
       FROM trusted_resources tr
-      ${filterJoin}
-      ${scheduleJoin}
       WHERE ${whereClause}
     `;
     const [countResult] = await mysqlConnection.promise().query(countQuery, queryParams);
@@ -31547,27 +31474,19 @@ router.get('/trusted-resources/public', async (req, res) => {
 
     // Get resources
     const resourcesQuery = `
-      SELECT DISTINCT
+      SELECT
         tr.id,
         ${lang === 'en' ? 'tr.title_english' : 'tr.title_spanish'} as title,
-        ${lang === 'en' ? 'tr.description_english' : 'tr.description_spanish'} as description,
-        ${lang === 'en' ? 'tr.information_english' : 'tr.information_spanish'} as information,
-        tr.address,
-        tr.city_id,
-          ST_Y(tr.coordinates) as latitude,
-          ST_X(tr.coordinates) as longitude,
-        tr.phone_number,
-        tr.email,
-        tr.website,
-        tr.image_url,
-        tr.image_url_small,
-        tr.image_url_medium,
-        tr.is_open
+        tr.address, ST_Y(tr.coordinates) AS latitude, ST_X(tr.coordinates) AS longitude,
+        tr.phone_number, tr.website,
+        ${mapOnly
+          ? 'COALESCE(NULLIF(tr.image_url_medium, \'\'), NULLIF(tr.image_url, \'\'), tr.image_url_small) AS image_url'
+          : `${lang === 'en' ? 'tr.description_english' : 'tr.description_spanish'} AS description,
+             ${lang === 'en' ? 'tr.information_english' : 'tr.information_spanish'} AS information,
+             tr.email, tr.image_url, tr.image_url_small, tr.image_url_medium`}
       FROM trusted_resources tr
-      ${filterJoin}
-      ${scheduleJoin}
       WHERE ${whereClause}
-      ORDER BY tr.title_english ASC
+      ORDER BY tr.title_english ASC, tr.id ASC
       LIMIT ? OFFSET ?
     `;
     queryParams.push(pageSizeNum, offset);
@@ -31577,7 +31496,7 @@ router.get('/trusted-resources/public', async (req, res) => {
     if (resources.length === 0) {
       return res.json({
         resources: [],
-        total: 0,
+        total,
         page: pageNum,
         pageSize: pageSizeNum
       });
@@ -31589,10 +31508,10 @@ router.get('/trusted-resources/public', async (req, res) => {
     // Get filters, prices, services, and schedules for all resources
     const [filtersMap, pricesMap, servicesMap, schedulesMap, attributesMap] = await Promise.all([
       getFiltersForResources(resourceIds),
-      getPricesForResources(resourceIds),
-      getServicesForResources(resourceIds),
-      getSchedulesForResources(resourceIds),
-      getAttributesForResources(resourceIds)
+      mapOnly ? null : getPricesForResources(resourceIds),
+      mapOnly ? null : getServicesForResources(resourceIds),
+      getSchedulesForResources(resourceIds, mapOnly ? clock : undefined),
+      mapOnly ? null : getAttributesForResources(resourceIds)
     ]);
 
     // Collect all S3 keys for batch processing
@@ -31612,21 +31531,25 @@ router.get('/trusted-resources/public', async (req, res) => {
     // Format response
     const formattedResources = resources.map(resource => {
       const schedules = schedulesMap.get(resource.id) || [];
-      const status = calculateCurrentStatus(schedules, lang);
+      const status = calculateCurrentStatus(schedules, lang, clock);
 
-      return {
+      const card = {
         id: resource.id,
         title: resource.title,
-        description: resource.description,
-        information: resource.information,
         address: resource.address,
         coordinates: formatTrustedResourceCoordinates(resource.latitude, resource.longitude),
         phoneNumber: resource.phone_number || null,
-        email: resource.email || null,
         website: resource.website || null,
-        ...buildTrustedResourceImageUrls(resource, urlMap),
-        isOpen: status.isOpen,
+        ...status,
         filters: (filtersMap.get(resource.id) || []).map(f => lang === 'en' ? f.nameEnglish : f.nameSpanish),
+      };
+      if (mapOnly) return { ...card, imageUrl: urlMap.get(resource.image_url) || null };
+      return {
+        ...card,
+        description: resource.description,
+        information: resource.information,
+        email: resource.email || null,
+        ...buildTrustedResourceImageUrls(resource, urlMap),
         prices: (pricesMap.get(resource.id) || []).map(p => lang === 'en' ? p.nameEnglish : p.nameSpanish),
         services: (servicesMap.get(resource.id) || []).map(s => lang === 'en' ? s.nameEnglish : s.nameSpanish),
         attributes: (attributesMap.get(resource.id) || []).map(a => ({
@@ -31635,9 +31558,7 @@ router.get('/trusted-resources/public', async (req, res) => {
           code: a.code,
           name: lang === 'en' ? a.nameEnglish : a.nameSpanish
         })),
-        schedules: schedules,
-        currentStatus: status.currentStatus,
-        todayHours: status.todayHours
+        schedules
       };
     });
 
@@ -31891,9 +31812,10 @@ router.get('/trusted-resources', verifyToken, async (req, res) => {
     });
 
     // Format response
+    const clock = resourceClock();
     const formattedResources = resources.map(resource => {
       const resourceSchedules = schedulesMap.get(resource.id) || [];
-      const status = calculateCurrentStatus(resourceSchedules, 'en');
+      const status = calculateCurrentStatus(resourceSchedules, 'en', clock);
 
       return {
         id: resource.id,

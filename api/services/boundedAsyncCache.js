@@ -24,10 +24,14 @@ function createBoundedAsyncCache({ maxEntries = 200, maxBytes = 8 * 1024 * 1024,
 
   function getOrCompute(key, ttlMs, compute) {
     const timestamp = now();
-    for (const [expiredKey, entry] of entries) {
-      if (!entry.promise && entry.expiresAt <= timestamp) remove(expiredKey, entry);
+    // Check this key only. A map with thousands of signed images would
+    // otherwise scan the entire cache once per image. LRU eviction still
+    // bounds unused entries, including ones nobody requests again.
+    let cached = entries.get(key);
+    if (cached && !cached.promise && cached.expiresAt <= timestamp) {
+      remove(key, cached);
+      cached = undefined;
     }
-    const cached = entries.get(key);
     if (cached) {
       // Refresh LRU order without interrupting an in-flight calculation.
       entries.delete(key);

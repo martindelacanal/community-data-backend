@@ -407,6 +407,9 @@ NODE
 log "Verificando el esquema de la clinica de prueba."
 node scripts/migrateClinicalSandbox.js --target=runtime
 
+log "Verificando indices de busqueda, entregas y calendario."
+node scripts/ensureLookupIndexes.js --apply
+
 pm2 restart "$app_name" --update-env --interpreter "$(command -v node)"
 
 ping_ready=0
