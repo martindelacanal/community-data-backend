@@ -17,3 +17,9 @@ For a smoke test, request the same page with and without `view=map`. Compare IDs
 Run `npm test` for isolated checks. The manual report delivery tool is excluded from test discovery and requires an explicit send command. It uses real mail and must never be part of a test or deploy step.
 
 Global search evaluates a resource's matching filters, services, prices, city and attributes using independent membership queries. This avoids multiplying rows across unrelated associations. Search still includes partial matches in localized text and contact fields. It reads only the two weekdays needed for the current opening status. To compare revisions, use public sample terms in both languages. Compare all matching IDs, the first 20 events, 30 articles and 20 resources, and the empty response. Keep search text and returned addresses out of application logs.
+
+## Retried interaction sessions
+
+POST `/api/interaction/session/start` returns 201 for a new visit or 200 for a retry of the same visit. Both responses contain the original `sessionPublicId`. Reuse the same ID only for retries. Sending more than 36 characters returns 400. A different visitor, account, path, route group, page type or entity using an existing ID receives 409.
+
+The unique index on `public_id` handles concurrent inserts. Only a duplicate requires an additional lookup. A retry cannot reopen a closed visit or change its duration, attribution or metadata. Run `node --test api/routes/interactionSession.test.js` to verify the handler without writing analytics or calling geolocation.

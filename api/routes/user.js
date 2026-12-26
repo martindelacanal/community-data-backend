@@ -49,6 +49,7 @@ const {
   fetchInteractionAcquisition
 } = require('../services/interactionMetrics');
 const { resolveInteractionGeoFromIp } = require('../services/interactionGeo');
+const { createInteractionSession } = require('../services/interactionSession');
 const { createBoundedAsyncCache } = require('../services/boundedAsyncCache');
 const { resourceClock, openResourceFilter, calculateCurrentStatus } = require('../services/resourceHours');
 const {
@@ -28342,6 +28343,10 @@ router.post('/interaction/session/start', verifyTokenLenientOptional, async (req
 
     const routeGroup = normalizeInteractionRouteGroup(pageType, req.body.routeGroup, routePath);
     const sessionPublicId = normalizeInteractionText(req.body.sessionPublicId, 64) || crypto.randomUUID();
+    // MySQL stores this identifier in a CHAR(36). Truncation can conflate visits.
+    if (Array.from(sessionPublicId).length > 36) {
+      return res.status(400).json({ error: 'Invalid interaction session id' });
+    }
     const entityType = normalizeInteractionEntityType(req.body.entityType);
     const entityId = normalizeInteractionEntityId(req.body.entityId);
     const metadata = normalizeInteractionMetadata(req.body.metadata);
@@ -28351,7 +28356,8 @@ router.post('/interaction/session/start', verifyTokenLenientOptional, async (req
     const screenHeight = normalizeInteractionInteger(req.body.screenHeight, { min: 0, max: 20000 });
     const userAgent = normalizeInteractionText(req.headers['user-agent'], 1000);
     const clientIp = getInteractionClientIp(req);
-    const geoData = await resolveInteractionGeoFromIp(mysqlConnection.promise(), clientIp);
+    const db = mysqlConnection.promise();
+    const geoData = await resolveInteractionGeoFromIp(db, clientIp);
     const operatingSystem = normalizeInteractionOperatingSystem(req.body.operatingSystem)
       || detectInteractionOperatingSystem(userAgent);
     const deviceCategory = normalizeInteractionDeviceCategory(req.body.deviceCategory)
@@ -28365,90 +28371,50 @@ router.post('/interaction/session/start', verifyTokenLenientOptional, async (req
     const utmMedium = normalizeInteractionUtmValue(req.body.utmMedium, 128);
     const utmCampaign = normalizeInteractionUtmValue(req.body.utmCampaign, 191);
 
-    await mysqlConnection.promise().query(
-      `
-        INSERT INTO interaction_sessions (
-          public_id,
-          visitor_id,
-          user_id,
-          is_authenticated,
-          ip_address,
-          user_agent,
-          referer,
-          language,
-          route_path,
-          route_url,
-          route_group,
-          page_type,
-          page_title,
-          entity_type,
-          entity_id,
-          operating_system,
-          access_channel,
-          device_category,
-          screen_width,
-          screen_height,
-          timezone_offset_minutes,
-          ip_country_code,
-          ip_country_name,
-          ip_region_name,
-          ip_city_name,
-          ip_latitude,
-          ip_longitude,
-          ip_geo_status,
-          ip_geo_source,
-          utm_source,
-          utm_medium,
-          utm_campaign,
-          metadata_json
-        ) VALUES (
-          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-          ?, ?, ?
-        )
-      `,
-      [
-        sessionPublicId,
-        visitorId,
-        currentUser?.id || null,
-        currentUser?.id ? 1 : 0,
-        clientIp,
-        userAgent,
-        normalizeInteractionText(req.headers.referer || req.body.referer, 1000),
-        language,
-        routePath,
-        normalizeInteractionText(req.body.routeUrl, 512),
-        routeGroup,
-        pageType,
-        normalizeInteractionText(req.body.pageTitle, 255),
-        entityType,
-        entityId,
-        operatingSystem,
-        accessChannel,
-        deviceCategory,
-        screenWidth,
-        screenHeight,
-        timezoneOffsetMinutes,
-        geoData.countryCode,
-        geoData.countryName,
-        geoData.regionName,
-        geoData.cityName,
-        geoData.latitude,
-        geoData.longitude,
-        normalizeInteractionText(geoData.status, 32),
-        normalizeInteractionText(geoData.source, 64),
-        utmSource,
-        utmMedium,
-        utmCampaign,
-        metadata ? JSON.stringify(metadata) : null
-      ]
-    );
-
-    return res.status(201).json({ sessionPublicId });
+    const outcome = await createInteractionSession(db, {
+      public_id: sessionPublicId,
+      visitor_id: visitorId,
+      user_id: currentUser?.id || null,
+      is_authenticated: currentUser?.id ? 1 : 0,
+      ip_address: clientIp,
+      user_agent: userAgent,
+      referer: normalizeInteractionText(req.headers.referer || req.body.referer, 1000),
+      language,
+      route_path: routePath,
+      route_url: normalizeInteractionText(req.body.routeUrl, 512),
+      route_group: routeGroup,
+      page_type: pageType,
+      page_title: normalizeInteractionText(req.body.pageTitle, 255),
+      entity_type: entityType,
+      entity_id: entityId,
+      operating_system: operatingSystem,
+      access_channel: accessChannel,
+      device_category: deviceCategory,
+      screen_width: screenWidth,
+      screen_height: screenHeight,
+      timezone_offset_minutes: timezoneOffsetMinutes,
+      ip_country_code: geoData.countryCode,
+      ip_country_name: geoData.countryName,
+      ip_region_name: geoData.regionName,
+      ip_city_name: geoData.cityName,
+      ip_latitude: geoData.latitude,
+      ip_longitude: geoData.longitude,
+      ip_geo_status: normalizeInteractionText(geoData.status, 32),
+      ip_geo_source: normalizeInteractionText(geoData.source, 64),
+      utm_source: utmSource,
+      utm_medium: utmMedium,
+      utm_campaign: utmCampaign,
+      metadata_json: metadata ? JSON.stringify(metadata) : null
+    });
+    if (outcome === 'conflict') {
+      return res.status(409).json({ error: 'Interaction session conflict' });
+    }
+    return res.status(outcome === 'created' ? 201 : 200).json({ sessionPublicId });
   } catch (error) {
-    console.error('Error starting interaction session:', error);
-    logger.error('Error starting interaction session:', error);
+    // MySQL errors may include the complete request and IP address in their SQL.
+    const reason = /^[A-Z0-9_]{1,64}$/.test(error?.code) ? error.code : 'UNKNOWN';
+    console.error('Error starting interaction session:', reason);
+    logger.error('Error starting interaction session:', reason);
     return res.status(500).json({ error: 'Internal server error' });
   }
 });
