@@ -29309,7 +29309,7 @@ router.get('/search', async (req, res) => {
     const { query, language } = req.query;
 
     // Validate required parameters
-    if (!query || !language) {
+    if (typeof query !== 'string' || !query.trim() || !language) {
       return res.status(400).json({ error: 'Missing required parameters: query and language' });
     }
 
@@ -29348,7 +29348,7 @@ router.get('/search', async (req, res) => {
           OR l.community_city LIKE ?
           OR l.address LIKE ?
         )
-      ORDER BY ce.date ASC, ce.time ASC
+      ORDER BY ce.date ASC, ce.time ASC, ce.id ASC
       LIMIT ?
     `;
 
@@ -29360,7 +29360,7 @@ router.get('/search', async (req, res) => {
     // ===== SEARCH ARTICLES =====
     const articlesQuery = `
       SELECT DISTINCT
-        a.id,
+        a.id, a.priority, a.publication_date,
         ${language === 'en' ? 'a.title_en' : 'a.title_es'} as title,
         ${language === 'en' ? 'a.slug_en' : 'a.slug_es'} as slug,
         ${language === 'en' ? 'a.subtitle_en' : 'a.subtitle_es'} as subtitle,
@@ -29371,13 +29371,15 @@ router.get('/search', async (req, res) => {
         AND ai.image_type = ${language === 'en' ? "'preview_en'" : "'preview_es'"}
       LEFT JOIN article_filter af ON a.id = af.article_id AND af.priority = 'Y'
       LEFT JOIN filter f ON af.filter_id = f.id
-      LEFT JOIN article_category ac ON a.id = ac.article_id
-      LEFT JOIN category c ON ac.category_id = c.id
       WHERE a.article_status_id = 2
         AND (
           ${language === 'en' ? 'a.title_en' : 'a.title_es'} LIKE ?
           OR ${language === 'en' ? 'a.subtitle_en' : 'a.subtitle_es'} LIKE ?
-          OR ${language === 'en' ? 'c.name_en' : 'c.name_es'} LIKE ?
+          OR a.id IN (
+            SELECT ac.article_id FROM article_category ac
+            INNER JOIN category c ON ac.category_id = c.id
+            WHERE ${language === 'en' ? 'c.name_en' : 'c.name_es'} LIKE ?
+          )
           OR EXISTS (
             SELECT 1 FROM article_filter af2
             INNER JOIN filter f2 ON af2.filter_id = f2.id
@@ -29385,7 +29387,7 @@ router.get('/search', async (req, res) => {
               AND ${language === 'en' ? 'f2.name_en' : 'f2.name_es'} LIKE ?
           )
         )
-      ORDER BY a.priority ASC, a.publication_date DESC
+      ORDER BY a.priority ASC, a.publication_date DESC, a.id ASC
       LIMIT ?
     `;
 
@@ -29395,54 +29397,55 @@ router.get('/search', async (req, res) => {
     );
 
     // ===== SEARCH TRUSTED RESOURCES =====
+    // Each relation can match independently. Joining the four lists together
+    // would evaluate the text predicates once per possible combination.
+    const resourceLanguage = language === 'en' ? 'english' : 'spanish';
     const trustedResourcesQuery = `
-      SELECT DISTINCT
+      SELECT
         tr.id,
-        ${language === 'en' ? 'tr.title_english' : 'tr.title_spanish'} as title,
+        tr.title_${resourceLanguage} AS title,
         tr.address,
         tr.image_url
       FROM trusted_resources tr
-      LEFT JOIN resource_filter_relations rfr ON tr.id = rfr.resource_id
-      LEFT JOIN resource_filters rf ON rfr.filter_id = rf.id
-      LEFT JOIN resource_service_relations rsr ON tr.id = rsr.resource_id
-      LEFT JOIN resource_services rs ON rsr.service_id = rs.id
-      LEFT JOIN resource_price_relations rpr ON tr.id = rpr.resource_id
-      LEFT JOIN resource_prices rp ON rpr.price_id = rp.id
-      LEFT JOIN resource_cities rc ON tr.city_id = rc.id
-      LEFT JOIN resource_attribute_relations rar ON tr.id = rar.resource_id
-      LEFT JOIN resource_attributes ra ON rar.attribute_id = ra.id
       WHERE tr.is_active = 1
         AND (
-          ${language === 'en' ? 'tr.title_english' : 'tr.title_spanish'} LIKE ?
-          OR ${language === 'en' ? 'tr.description_english' : 'tr.description_spanish'} LIKE ?
-          OR ${language === 'en' ? 'tr.information_english' : 'tr.information_spanish'} LIKE ?
+          tr.title_${resourceLanguage} LIKE ?
+          OR tr.description_${resourceLanguage} LIKE ?
+          OR tr.information_${resourceLanguage} LIKE ?
           OR tr.address LIKE ?
           OR tr.phone_number LIKE ?
           OR tr.email LIKE ?
           OR tr.website LIKE ?
-          OR ${language === 'en' ? 'rf.name_english' : 'rf.name_spanish'} LIKE ?
-          OR ${language === 'en' ? 'rs.name_english' : 'rs.name_spanish'} LIKE ?
-          OR ${language === 'en' ? 'rp.name_english' : 'rp.name_spanish'} LIKE ?
-          OR rc.name LIKE ?
-          OR ${language === 'en' ? 'ra.name_english' : 'ra.name_spanish'} LIKE ?
+          OR tr.id IN (
+            SELECT rfr.resource_id FROM resource_filter_relations rfr
+            INNER JOIN resource_filters rf ON rfr.filter_id = rf.id
+            WHERE rf.name_${resourceLanguage} LIKE ?
+          )
+          OR tr.id IN (
+            SELECT rsr.resource_id FROM resource_service_relations rsr
+            INNER JOIN resource_services rs ON rsr.service_id = rs.id
+            WHERE rs.name_${resourceLanguage} LIKE ?
+          )
+          OR tr.id IN (
+            SELECT rpr.resource_id FROM resource_price_relations rpr
+            INNER JOIN resource_prices rp ON rpr.price_id = rp.id
+            WHERE rp.name_${resourceLanguage} LIKE ?
+          )
+          OR tr.city_id IN (SELECT rc.id FROM resource_cities rc WHERE rc.name LIKE ?)
+          OR tr.id IN (
+            SELECT rar.resource_id FROM resource_attribute_relations rar
+            INNER JOIN resource_attributes ra ON rar.attribute_id = ra.id
+            WHERE ra.name_${resourceLanguage} LIKE ?
+          )
         )
-      ORDER BY tr.created_at DESC
+      ORDER BY tr.created_at DESC, tr.id DESC
       LIMIT ?
     `;
 
     const trustedResourcesParams = [
-      searchTerm, // title
-      searchTerm, // description
-      searchTerm, // information
-      searchTerm, // address
-      searchTerm, // phone_number
-      searchTerm, // email
-      searchTerm, // website
-      searchTerm, // filter (category) name
-      searchTerm, // service name
-      searchTerm, // price name
-      searchTerm, // city / location name
-      searchTerm, // age / gender / language attribute name
+      searchTerm, searchTerm, searchTerm, // localized title, description, information
+      searchTerm, searchTerm, searchTerm, searchTerm, // address, phone, email, website
+      searchTerm, searchTerm, searchTerm, searchTerm, searchTerm, // filter, service, price, city, attribute
       maxTrustedResources
     ];
 
@@ -29493,7 +29496,7 @@ router.get('/search', async (req, res) => {
     });
 
     // Format articles and group by category
-    const articlesGroupedByCategory = {};
+    const articlesGroupedByCategory = Object.create(null);
 
     articles.forEach(article => {
       const categories = categoriesMap.get(article.id) || [];
@@ -29526,9 +29529,10 @@ router.get('/search', async (req, res) => {
     let trustedResourcesFormatted = [];
 
     if (trustedResourceIds.length > 0) {
+      const clock = resourceClock();
       const [filtersMap, schedulesMap] = await Promise.all([
         getFiltersForResources(trustedResourceIds),
-        getSchedulesForResources(trustedResourceIds)
+        getSchedulesForResources(trustedResourceIds, clock)
       ]);
 
       const trustedS3Keys = trustedResources
@@ -29544,7 +29548,6 @@ router.get('/search', async (req, res) => {
         }
       });
 
-      const clock = resourceClock();
       trustedResourcesFormatted = trustedResources.map(resource => {
         const schedules = schedulesMap.get(resource.id) || [];
         const status = calculateCurrentStatus(schedules, language, clock);
