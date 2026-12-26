@@ -1,15 +1,21 @@
+'use strict';
+
+// This command delivers actual reports. Refuse test discovery, imports, or
+// accidental execution before loading credentials or opening any connections.
+if (require.main !== module || process.env.NODE_TEST_CONTEXT) return;
+if (process.argv.length !== 4 || process.argv[2] !== '--send' || !['weekly', 'monthly'].includes(process.argv[3])) {
+    console.error('Manual email delivery requires --send weekly or --send monthly.');
+    process.exitCode = 1;
+    return;
+}
+
 require('dotenv').config({ path: './.env' }); // Load environment variables
-const mysqlConnection = require('./api/connection/connection.js');
-const email = require('./api/email/email.js');
+const mysqlConnection = require('../api/connection/connection.js');
+const email = require('../api/email/email.js');
 const moment = require('moment-timezone');
 
-// Import functions from server.js - ACTUALIZAR A LAS NUEVAS FUNCIONES EXCEL
-const {
-    getRawDataExcel,
-    getNewRegistrationsExcel,
-    getNewRegistrationsWithoutHealthInsuranceExcel,
-    getSummaryExcel
-} = require('./server.js'); // Adjust path if necessary
+const { getRawDataExcel } = require('../api/services/rawDataReport');
+const { getNewRegistrationsExcel, getNewRegistrationsWithoutHealthInsuranceExcel, getSummaryExcel } = require('../api/services/reportWorkbooks');
 
 // Test function to manually run the weekly reports generation
 async function testWeeklyReports() {
@@ -80,7 +86,7 @@ async function testWeeklyReports() {
                     console.log(`Sending email for client: ${client.name} to: ${customEmail}`);
 
                     // CAMBIO: Usar la nueva función de email para Excel
-                    await email.sendEmailWithExcelAttachment(
+                    const result = await email.sendEmailWithExcelAttachment(
                         subject,
                         message,
                         excelRawData,
@@ -91,6 +97,7 @@ async function testWeeklyReports() {
                         [customEmail] // Send only to the test email address
                     );
 
+                    if (result.status !== 200) throw new Error('SMTP acceptance not confirmed');
                     console.log(`Email sent successfully for client: ${client.name}`);
                 } else {
                     console.log(`No summary data generated for client: ${client.name}. Skipping email.`);
@@ -193,7 +200,7 @@ async function testMonthlyReports() {
                     console.log(`Sending email for client: ${client.name} to: ${customEmail}`);
 
                     // CAMBIO: Usar la nueva función de email para Excel
-                    await email.sendEmailWithExcelAttachment(
+                    const result = await email.sendEmailWithExcelAttachment(
                         subject,
                         message,
                         excelRawData,
@@ -203,6 +210,7 @@ async function testMonthlyReports() {
                         password,
                         [customEmail]
                     );
+                    if (result.status !== 200) throw new Error('SMTP acceptance not confirmed');
                     console.log(`Email sent successfully for client: ${client.name}`);
                 } else {
                     console.log(`No summary data generated for client: ${client.name}. Skipping email.`);
@@ -218,36 +226,7 @@ async function testMonthlyReports() {
     }
 }
 
-// Run the test 
-// You can choose to run one or both tests:
-testWeeklyReports()
-    .then(() => console.log('Test completed'))
-    .catch(err => {
-        console.error('Test failed:', err);
-        process.exitCode = 1; // Indicate failure
-    })
-    .finally(async () => {
-        try {
-            await mysqlConnection.end(); // Close the database connection
-            console.log('Database connection closed.');
-        } catch (closeErr) {
-            console.error('Error closing database connection:', closeErr);
-        }
-        process.exit(); // Ensure the script exits
-    });
-
-// testMonthlyReports()
-//     .then(() => console.log('Test completed'))
-//     .catch(err => {
-//         console.error('Test failed:', err);
-//         process.exitCode = 1;
-//     })
-//     .finally(async () => {
-//         try {
-//             await mysqlConnection.end();
-//             console.log('Database connection closed.');
-//         } catch (closeErr) {
-//             console.error('Error closing database connection:', closeErr);
-//         }
-//         process.exit();
-//     });
+const sendReports = process.argv[3] === 'weekly' ? testWeeklyReports : testMonthlyReports;
+sendReports().catch(() => {
+    process.exitCode = 1;
+}).finally(() => mysqlConnection.promise().end());

@@ -121,8 +121,7 @@ test, a participating Google account and Google Play services.
 
 ## Isolated verification
 
-Run only these explicit files; do not run the repository's `server.test.js`,
-which initializes live application services:
+Run these isolated tests. The manual email delivery command lives outside test discovery in `scripts/sendTestReports.js`.
 
 ```powershell
 node --test api/services/restoreCredentials.test.js api/services/restoreCredentialsRepository.test.js api/routes/restoreCredentials.test.js
