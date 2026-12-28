@@ -49,6 +49,7 @@ const {
   shouldIncludeBeneficiaryEvent
 } = require('../utils/postEventSurvey');
 const healthEventAnalytics = require('../services/healthEventAnalytics');
+const { standActivitySql, registrationCheckinsSql } = require('../services/healthEventStandActivity');
 const healthEventWristbands = require('../services/healthEventWristbands');
 const { buildReservationUrl, manageReservation, cancelRegistrationAsManager, readReservationToken, lockActiveClinicManager, ReservationError } = require('../services/healthEventReservation');
 const { saveParticipantRegistration } = require('../services/healthEventParticipantRegistration');
@@ -3384,8 +3385,7 @@ router.get('/health-events/:id(\\d+)/registrations', verifyToken, requireAdmin, 
               r.contact_email, r.source, r.status, r.submitted_at,
               (SELECT GROUP_CONCAT(DATE_FORMAT(d.event_date, '%Y-%m-%d') ORDER BY d.event_date SEPARATOR ', ')
                  FROM health_event_registration_date d WHERE d.registration_id = r.id) AS dates,
-              (SELECT COUNT(*) FROM health_event_scan s
-                 WHERE s.registration_id = r.id AND s.scan_type = 'checkin') AS checkins,
+              ${registrationCheckinsSql} AS checkins,
               ${appointmentSummary} AS appointment_summary
        ${scope} ${groupBy}
        ORDER BY r.id DESC LIMIT ? OFFSET ?`, [...params, pageSize, (page - 1) * pageSize]);
@@ -3437,8 +3437,7 @@ router.get('/health-events/:id(\\d+)/registrations/csv', verifyToken, requireAdm
               (SELECT GROUP_CONCAT(CONCAT(DATE_FORMAT(d.event_date, '%Y-%m-%d'),
                       COALESCE(CONCAT(' (', d.priority_service, ')'), '')) ORDER BY d.event_date SEPARATOR ', ')
                  FROM health_event_registration_date d WHERE d.registration_id = r.id) AS dates,
-              (SELECT COUNT(*) FROM health_event_scan s
-                 WHERE s.registration_id = r.id AND s.scan_type = 'checkin') AS checkins,
+              ${registrationCheckinsSql} AS checkins,
               ${appointmentSummary} AS appointment_summary
        ${scope} ${groupBy}
        ORDER BY r.id DESC`, params);
@@ -3605,6 +3604,11 @@ router.get('/health-events/registrations/:registrationId(\\d+)', verifyToken, re
        LEFT JOIN user vu ON vu.id = s.volunteer_user_id
        WHERE s.registration_id = ? ORDER BY s.scanned_at`, [registrationId]);
 
+    const [paperCheckins] = await mysqlConnection.promise().query(
+      `SELECT DATE_FORMAT(p.event_date, '%Y-%m-%d') AS day, st.name_en AS stand_en, st.name_es AS stand_es
+       FROM health_event_stand_adjustment p JOIN health_event_stand st ON st.id = p.stand_id
+       WHERE p.registration_id = ? AND st.health_event_id = ? AND p.excluded_scan_id IS NULL
+       ORDER BY p.event_date, p.id`, [registrationId, registration.health_event_id]);
     const activeRegistration = registration.registration_role === 'beneficiary' && registration.status === 'registered'
       && registration.deleted === 'N' && registration.event_enabled === 'Y' && !hasEventEnded(registration);
     const lastCheckin = scans.findLast(scan => scan.scan_type === 'checkin');
@@ -3663,6 +3667,7 @@ router.get('/health-events/registrations/:registrationId(\\d+)', verifyToken, re
       })),
       answers,
       scans,
+      paper_checkins: paperCheckins,
       assignments
     });
   } catch (error) {
@@ -4088,7 +4093,7 @@ router.get('/health-events/:id(\\d+)/metrics-summary', verifyToken, requireAdmin
     // databases without the MySQL timezone tables working (CONVERT_TZ => NULL).
     const event = await getEventById(id);
     const timezone = (event && event.timezone) || 'America/Los_Angeles';
-    const localDay = 'DATE(COALESCE(CONVERT_TZ(s.scanned_at, @@session.time_zone, ?), s.scanned_at))';
+    const localDay = 'COALESCE(s.paper_day, DATE(COALESCE(CONVERT_TZ(s.scanned_at, @@session.time_zone, ?), s.scanned_at)))';
 
     const [bySource] = await mysqlConnection.promise().query(
       `SELECT registration_role, source, COUNT(*) AS total
@@ -4097,13 +4102,13 @@ router.get('/health-events/:id(\\d+)/metrics-summary', verifyToken, requireAdmin
     const [scansPerStand] = await mysqlConnection.promise().query(
       `SELECT st.id AS stand_id, st.name_en, st.name_es, ${localDay} AS day, s.scan_type, COUNT(*) AS total,
               COUNT(DISTINCT s.scanned_user_id) AS unique_people
-       FROM health_event_scan s INNER JOIN health_event_stand st ON st.id = s.stand_id
+       FROM ${standActivitySql} s INNER JOIN health_event_stand st ON st.id = s.stand_id
        WHERE s.health_event_id = ?
        GROUP BY st.id, st.name_en, st.name_es, day, s.scan_type
        ORDER BY st.sort_order, day`, [timezone, id]);
     const [uniquePerDay] = await mysqlConnection.promise().query(
       `SELECT ${localDay} AS day, COUNT(DISTINCT s.scanned_user_id) AS unique_attendees
-       FROM health_event_scan s WHERE s.health_event_id = ? GROUP BY day ORDER BY day`, [timezone, id]);
+       FROM ${standActivitySql} s WHERE s.health_event_id = ? GROUP BY day ORDER BY day`, [timezone, id]);
     const [appointmentsPerService] = await mysqlConnection.promise().query(
       `SELECT sl.service_key, sl.slot_date,
               COUNT(CASE WHEN a.status = 'booked' THEN 1 END) AS booked,

@@ -15,6 +15,7 @@
  */
 
 const mysqlConnection = require('../connection/connection');
+const { standActivitySql } = require('./healthEventStandActivity');
 const XLSX = require('xlsx-js-style');
 
 const DEFAULT_TIMEZONE = 'America/Los_Angeles';
@@ -141,6 +142,7 @@ function filterScans(scans, filters) {
   return scans.filter(scan => {
     if (filters.from && scan.day < filters.from) return false;
     if (filters.to && scan.day > filters.to) return false;
+    if (scan.paper && (filters.time_from || filters.time_to)) return false;
     if (filters.time_from && scan.time < filters.time_from) return false;
     if (filters.time_to && scan.time > filters.time_to) return false;
     if (standSet.size && !standSet.has(scan.stand_id)) return false;
@@ -177,7 +179,7 @@ async function loadEvent(eventId) {
 
 async function loadScans(eventId, timezone) {
   const [rows] = await mysqlConnection.promise().query(
-    `SELECT s.id AS scan_id, s.scan_type, s.paired_scan_id,
+    `SELECT s.id AS scan_id, s.scan_type, s.paired_scan_id, s.paper_day,
             ${localExpr('s.scanned_at')} AS scanned_at_local,
             DATE_FORMAT(s.scanned_at, '%Y-%m-%d %H:%i:%s') AS scanned_at_utc,
             s.stand_id, st.name_en AS stand_en, st.name_es AS stand_es,
@@ -187,25 +189,26 @@ async function loadScans(eventId, timezone) {
             s.scanned_user_id, bu.firstname, bu.lastname, bu.email, bu.phone,
             s.volunteer_user_id, vu.firstname AS volunteer_firstname, vu.lastname AS volunteer_lastname,
             vu.username AS volunteer_username, vu.email AS volunteer_email
-     FROM health_event_scan s
+     FROM ${standActivitySql} s
      INNER JOIN health_event_stand st ON st.id = s.stand_id
      LEFT JOIN health_event_stand_service ss ON ss.id = s.service_id
      LEFT JOIN health_event_registration r ON r.id = s.registration_id
-     INNER JOIN user bu ON bu.id = s.scanned_user_id
+     LEFT JOIN user bu ON bu.id = s.scanned_user_id
      LEFT JOIN user vu ON vu.id = s.volunteer_user_id
      WHERE s.health_event_id = ?
-     ORDER BY s.scanned_at ASC, s.id ASC`, [timezone, eventId]);
+     ORDER BY s.scanned_at ASC, s.id ASC, s.paper_day, s.registration_id`, [timezone, eventId]);
 
   return rows.map(row => {
     const local = row.scanned_at_local || '';
     return {
-      scan_id: Number(row.scan_id),
+      scan_id: row.scan_id == null ? null : Number(row.scan_id),
+      paper: row.paper_day != null,
       scan_type: row.scan_type,
       paired_scan_id: row.paired_scan_id != null ? Number(row.paired_scan_id) : null,
       local,
-      day: local.slice(0, 10),
+      day: row.paper_day || local.slice(0, 10),
       time: local.slice(11, 16),
-      hour: Number.parseInt(local.slice(11, 13), 10) || 0,
+      hour: row.paper_day ? null : Number.parseInt(local.slice(11, 13), 10) || 0,
       scanned_at_utc: row.scanned_at_utc,
       stand_id: row.stand_id,
       stand_en: row.stand_en,
@@ -588,6 +591,7 @@ function buildDailySummary(snapshot, scans, filters, scheduledDays, attendedByDa
   const scanCounts = new Map();
   const enteredByDay = new Map();
   for (const scan of scans) {
+    if (scan.paper) continue;
     scanCounts.set(scan.day, (scanCounts.get(scan.day) || 0) + 1);
     if (scan.is_entry && scan.scan_type === 'checkin') {
       increment(enteredByDay, scan.day, () => new Set()).add(scan.user_id);
@@ -623,6 +627,8 @@ function buildDailySummary(snapshot, scans, filters, scheduledDays, attendedByDa
 
 function buildAnalytics(snapshot, filters, lang) {
   const scans = filterScans(snapshot.scans, filters);
+  const electronic = scans.filter(scan => !scan.paper);
+  const paperCount = scans.length - electronic.length;
   const checkoutAnswersByScan = new Map();
   for (const row of snapshot.checkoutAnswers) {
     if (!checkoutAnswersByScan.has(row.scan_id)) checkoutAnswersByScan.set(row.scan_id, []);
@@ -637,10 +643,11 @@ function buildAnalytics(snapshot, filters, lang) {
   const dayKeys = Array.from(new Set(scans.map(scan => scan.day))).filter(Boolean).sort();
 
   // ---- KPIs ----
-  const attendedUsers = new Set(scans.map(scan => scan.user_id));
+  const attendedUsers = new Set(scans.map(scan => scan.user_id).filter(id => id != null));
   const scanningVolunteers = new Set(scans.map(scan => scan.volunteer_user_id).filter(id => id != null));
   const standsPerUser = new Map();
   for (const scan of scans) {
+    if (scan.user_id == null) continue;
     increment(standsPerUser, scan.user_id, () => new Set()).add(scan.stand_id);
   }
   // Administrative backfills keep counting as check-outs and closed visits,
@@ -663,7 +670,9 @@ function buildAnalytics(snapshot, filters, lang) {
       beneficiaryRegs.length - beneficiaryRegs.filter(r => attendedUsers.has(r.user_id)).length, 0),
     walkins,
     attended_with_appointment: attendedUsers.size - walkins,
-    total_scans: scans.length,
+    total_scans: electronic.length,
+    paper_checkins: paperCount,
+    unlinked_checkins: scans.filter(scan => scan.paper && scan.user_id == null).length,
     checkins: scans.filter(scan => scan.scan_type === 'checkin').length,
     checkouts: scans.filter(scan => scan.scan_type === 'checkout').length,
     scanning_volunteers: scanningVolunteers.size,
@@ -697,7 +706,7 @@ function buildAnalytics(snapshot, filters, lang) {
       service_order: scan.service_order || 0
     }));
     bucket.total += 1;
-    bucket.people.add(scan.user_id);
+    if (scan.user_id != null) bucket.people.add(scan.user_id);
     if (scan.volunteer_user_id != null) bucket.volunteers.add(scan.volunteer_user_id);
   }
   const by_stand_service = Array.from(standServiceMap.values())
@@ -727,17 +736,23 @@ function buildAnalytics(snapshot, filters, lang) {
       stand_order: scan.stand_order,
       service_order: scan.service_order || 0,
       checkins: 0,
+      paper_checkins: 0,
+      unlinked_checkins: 0,
       checkouts: 0,
       people: new Set(),
       volunteers: new Set(),
       per_day: {}
     }));
     if (scan.scan_type === 'checkin') bucket.checkins += 1; else bucket.checkouts += 1;
-    bucket.people.add(scan.user_id);
+    if (scan.user_id != null) bucket.people.add(scan.user_id);
+    if (scan.paper) {
+      bucket.paper_checkins++;
+      if (scan.user_id == null) bucket.unlinked_checkins++;
+    }
     if (scan.volunteer_user_id != null) bucket.volunteers.add(scan.volunteer_user_id);
     if (!bucket.per_day[scan.day]) bucket.per_day[scan.day] = { checkins: 0, checkouts: 0, people: new Set() };
     if (scan.scan_type === 'checkin') bucket.per_day[scan.day].checkins += 1; else bucket.per_day[scan.day].checkouts += 1;
-    bucket.per_day[scan.day].people.add(scan.user_id);
+    if (scan.user_id != null) bucket.per_day[scan.day].people.add(scan.user_id);
   }
 
   const dwellByKey = new Map();
@@ -760,6 +775,8 @@ function buildAnalytics(snapshot, filters, lang) {
         service_id: row.service_id,
         service_name: row.service_name,
         checkins: row.checkins,
+        paper_checkins: row.paper_checkins,
+        unlinked_checkins: row.unlinked_checkins,
         checkouts: row.checkouts,
         total: row.checkins + row.checkouts,
         unique_people: row.people.size,
@@ -884,7 +901,7 @@ function buildAnalytics(snapshot, filters, lang) {
 
   // ---- hourly flow ----
   const hourMap = new Map();
-  for (const scan of scans) {
+  for (const scan of electronic) {
     const key = `${scan.day}|${scan.hour}`;
     const bucket = increment(hourMap, key, () => ({
       day: scan.day, hour: scan.hour, checkins: 0, checkouts: 0, people: new Set()
@@ -974,12 +991,14 @@ function buildAnalytics(snapshot, filters, lang) {
   }
   const attendedByDay = new Map();
   for (const scan of scans) {
+    if (scan.user_id == null) continue;
     increment(attendedByDay, scan.day, () => new Set()).add(scan.user_id);
   }
   const hasArrivalQuestion = arrivalQuestionIds(snapshot.questions).length > 0;
   const dailySummary = buildDailySummary(snapshot, scans, filters, signedUpByDay.keys(), attendedByDay, hasArrivalQuestion);
   const firstDayByUser = new Map();
   for (const scan of snapshot.scans) {
+    if (scan.user_id == null) continue;
     const firstDay = firstDayByUser.get(scan.user_id);
     if (!firstDay || scan.day < firstDay) firstDayByUser.set(scan.user_id, scan.day);
   }
@@ -1075,7 +1094,7 @@ function buildScanLog(snapshot, filters, lang, page, pageSize) {
   }
   const scans = filterScans(snapshot.scans, filters);
   // Newest first: during and right after an event this is a live feed.
-  const ordered = [...scans].reverse();
+  const ordered = scans.filter(scan => !scan.paper).reverse();
   const total = ordered.length;
   const start = (page - 1) * pageSize;
   const rows = ordered.slice(start, start + pageSize).map(scan => ({
@@ -1123,11 +1142,15 @@ function buildSummaryTable(analytics, lang) {
     [label(lang, 'Filters applied', 'Filtros aplicados'), analytics.filters_label],
     [label(lang, 'Registered participants', 'Participantes registrados'), k.registered_beneficiaries],
     [label(lang, 'Registered volunteers', 'Voluntarios registrados'), k.registered_volunteers],
-    [label(lang, 'Participants scanned at least once', 'Participantes con al menos un escaneo'), k.attended_beneficiaries],
-    [label(lang, 'Registered with no scan in this selection', 'Registrados sin escaneos en esta selección'), k.registered_without_scans],
+    [label(lang, 'Identified attendees', 'Asistentes identificados'), k.attended_beneficiaries],
+    [label(lang, 'Registered without activity in this selection', 'Registrados sin actividad en esta selección'), k.registered_without_scans],
     [label(lang, 'Attended with a booked appointment', 'Asistieron con cita reservada'), k.attended_with_appointment],
     [label(lang, 'Attendees without a booked appointment on the current schedule', 'Asistentes sin turno reservado en la agenda actual'), k.walkins],
     [label(lang, 'Total scans', 'Escaneos totales'), k.total_scans],
+    ...(k.paper_checkins ? [
+      [label(lang, 'Additional paper check-ins', 'Check-ins adicionales en papel'), k.paper_checkins],
+      [label(lang, 'Paper check-ins without a linked participant', 'Check-ins en papel sin participante identificado'), k.unlinked_checkins]
+    ] : []),
     [label(lang, 'Check-ins', 'Check-ins'), k.checkins],
     [label(lang, 'Check-outs', 'Check-outs'), k.checkouts],
     [label(lang, 'Service visits (entry desk excluded)', 'Visitas de servicio (sin la entrada)'), k.service_visits],
@@ -1176,6 +1199,7 @@ function describeFilters(snapshot, filters, lang) {
 }
 
 function buildStandSummaryTable(analytics, lang) {
+  const withPaper = analytics.kpis.paper_checkins > 0;
   const headers = [
     label(lang, 'Stand', 'Puesto'), label(lang, 'Service / partner', 'Servicio / organización'),
     label(lang, 'Check-ins', 'Check-ins'), label(lang, 'Check-outs', 'Check-outs'),
@@ -1189,15 +1213,18 @@ function buildStandSummaryTable(analytics, lang) {
     ...analytics.days.flatMap(day => [
       `${day} · ${label(lang, 'check-ins', 'check-ins')}`,
       `${day} · ${label(lang, 'people', 'personas')}`
-    ])
+    ]),
+    ...(withPaper ? [label(lang, 'Paper check-ins', 'Check-ins en papel'),
+      label(lang, 'Unlinked check-ins', 'Check-ins sin identificar')] : [])
   ];
   const rows = analytics.by_stand.map(row => [
-    row.stand_name, row.service_name, row.checkins, row.checkouts, row.total,
+    row.stand_name, row.service_name, row.checkins, row.checkouts, row.total - row.paper_checkins,
     row.unique_people, row.share_of_attendees, row.volunteers,
     row.avg_minutes == null ? '' : row.avg_minutes,
     row.median_minutes == null ? '' : row.median_minutes,
     row.open_visits,
-    ...row.per_day.flatMap(cell => [cell.checkins, cell.unique_people])
+    ...row.per_day.flatMap(cell => [cell.checkins, cell.unique_people]),
+    ...(withPaper ? [row.paper_checkins, row.unlinked_checkins] : [])
   ]);
   return { key: 'stand_summary', title: label(lang, 'By stand', 'Por puesto'), headers, rows };
 }
@@ -1206,7 +1233,7 @@ function buildAttendanceTable(analytics, lang) {
   const headers = [
     label(lang, 'Day', 'Día'),
     label(lang, 'Signed up for this day', 'Anotados para este día'),
-    label(lang, 'Attended (scanned)', 'Asistieron (escaneados)'),
+    label(lang, 'Identified attendees', 'Asistentes identificados'),
     label(lang, 'Signed up and attended', 'Anotados que asistieron'),
     label(lang, 'Show rate %', '% de asistencia'),
     label(lang, 'No-show', 'No asistieron'),
@@ -1235,7 +1262,7 @@ function buildAttendanceTable(analytics, lang) {
 }
 
 function buildScanLogTable(snapshot, filters, lang) {
-  const scans = filterScans(snapshot.scans, filters);
+  const scans = filterScans(snapshot.scans, filters).filter(scan => !scan.paper);
   const answersByScan = new Map();
   for (const row of snapshot.checkoutAnswers) {
     if (!answersByScan.has(row.scan_id)) answersByScan.set(row.scan_id, []);
@@ -1317,12 +1344,12 @@ function buildVisitsTable(snapshot, filters, lang) {
   const rows = visits.map(visit => {
     const answers = new Map(visit.answers.map(row => [row.question_id, answerValue(row, lang)]));
     return [
-      visit.checkin.scan_id,
+      visit.checkin.paper ? label(lang, 'Paper', 'Papel') : visit.checkin.scan_id,
       visit.checkin.day,
       pickLang(visit.checkin, 'stand', lang),
       visit.checkin.service_id ? pickLang(visit.checkin, 'service', lang) : '',
       visit.checkin.person_name,
-      visit.checkin.user_id,
+      visit.checkin.user_id ?? '',
       visit.checkin.person_phone,
       visit.checkin.time,
       visit.checkout ? visit.checkout.time : '',
@@ -1350,16 +1377,17 @@ function buildParticipantsTable(snapshot, filters, lang) {
   // scan aggregates per user
   const perUser = new Map();
   for (const scan of scans) {
+    if (scan.user_id == null) continue;
     const bucket = increment(perUser, scan.user_id, () => ({
       total: 0, checkins: 0, checkouts: 0, stands: new Set(), days: new Set(),
       first: scan.local, last: scan.local, cells: new Map(), volunteers: new Set()
     }));
-    bucket.total += 1;
+    if (!scan.paper) bucket.total += 1;
     if (scan.scan_type === 'checkin') bucket.checkins += 1; else bucket.checkouts += 1;
     bucket.stands.add(scan.stand_id);
     bucket.days.add(scan.day);
-    if (scan.local < bucket.first) bucket.first = scan.local;
-    if (scan.local > bucket.last) bucket.last = scan.local;
+    if (scan.local && (!bucket.first || scan.local < bucket.first)) bucket.first = scan.local;
+    if (scan.local && (!bucket.last || scan.local > bucket.last)) bucket.last = scan.local;
     if (scan.volunteer_name) bucket.volunteers.add(scan.volunteer_name);
     if (scan.scan_type === 'checkin') {
       const standKey = `stand_${scan.stand_id}`;
@@ -1403,7 +1431,7 @@ function buildParticipantsTable(snapshot, filters, lang) {
     const stats = perUser.get(registration.user_id) || null;
     if (filters.only_attendees && !stats) continue;
     const registrationAnswers = answersByRegistration.get(registration.registration_id);
-    const onSiteMinutes = stats ? minutesBetween(stats.first, stats.last) : '';
+    const onSiteMinutes = stats?.first ? minutesBetween(stats.first, stats.last) : '';
     rows.push([
       registration.registration_id,
       registration.user_id,
@@ -1451,6 +1479,7 @@ function buildParticipantServicesTable(snapshot, filters, lang) {
   const scans = filterScans(snapshot.scans, filters);
   const map = new Map();
   for (const scan of scans) {
+    if (scan.user_id == null) continue;
     const key = `${scan.user_id}|${scan.stand_id}|${scan.service_id || 0}`;
     const bucket = increment(map, key, () => ({
       user_id: scan.user_id,
@@ -1467,8 +1496,8 @@ function buildParticipantServicesTable(snapshot, filters, lang) {
     }));
     bucket.days.add(scan.day);
     if (scan.scan_type === 'checkin') bucket.checkins += 1; else bucket.checkouts += 1;
-    if (scan.local < bucket.first) bucket.first = scan.local;
-    if (scan.local > bucket.last) bucket.last = scan.local;
+    if (scan.local && (!bucket.first || scan.local < bucket.first)) bucket.first = scan.local;
+    if (scan.local && (!bucket.last || scan.local > bucket.last)) bucket.last = scan.local;
     if (scan.volunteer_name) bucket.volunteers.add(scan.volunteer_name);
   }
   const headers = [
@@ -1586,6 +1615,7 @@ function buildVolunteerScansTable(snapshot, filters, lang) {
   const scans = filterScans(snapshot.scans, filters);
   const map = new Map();
   for (const scan of scans) {
+    if (scan.paper) continue;
     if (scan.volunteer_user_id == null) continue;
     const key = `${scan.volunteer_user_id}|${scan.stand_id}|${scan.service_id || 0}|${scan.day}`;
     const bucket = increment(map, key, () => ({
@@ -1627,6 +1657,7 @@ function buildStandHourlyTable(snapshot, filters, lang) {
   const scans = filterScans(snapshot.scans, filters);
   const map = new Map();
   for (const scan of scans) {
+    if (scan.paper) continue;
     const key = `${scan.day}|${scan.hour}|${scan.stand_id}|${scan.service_id || 0}`;
     const bucket = increment(map, key, () => ({
       day: scan.day,

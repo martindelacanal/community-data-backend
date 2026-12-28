@@ -799,3 +799,48 @@ test('scan searches tolerate accents and formatted phone numbers', () => {
     assert.equal(result.kpis.total_scans, 1);
   }
 });
+
+test('paper visits count towards service totals without inventing people, hours, volunteers or scans', () => {
+  const snapshot = buildSnapshot();
+  const paper = {
+    ...scan({ scan_id: null, registration_id: 3, user_id: 102, stand_id: 3, person_name: 'Carla',
+      local: '2026-08-08', volunteer_user_id: null }),
+    paper: true, local: '', scanned_at_utc: null, hour: null, time: ''
+  };
+  const anonymous = { ...paper, registration_id: null, user_id: null, person_name: '', source: null };
+  snapshot.scans.unshift(paper, anonymous, anonymous);
+  const result = analytics.buildAnalytics(snapshot, NO_FILTERS, 'en');
+  const stand = result.by_stand.find(row => row.stand_id === 3 && row.service_id === null);
+  assert.deepEqual(stand.per_day.map(d => [d.checkins, d.unique_people]), [[3, 1], [0, 0]]);
+  assert.equal(result.by_stand_service.find(row => row.stand_id === 3 && !row.service_id).unique_people, 1);
+  assert.deepEqual([stand.paper_checkins, stand.unlinked_checkins, stand.volunteers], [3, 2, 0]);
+  assert.equal(result.kpis.total_scans, 6);
+  assert.equal(result.kpis.attended_beneficiaries, 3);
+  assert.equal(result.kpis.service_visits, 6);
+  assert.equal(result.attendance_by_day[0].attended, 3);
+  assert.equal(result.daily_summary[0].scans, 5);
+  assert.equal(result.by_hour.reduce((sum, row) => sum + row.total, 0), 6);
+  assert.equal(analytics.buildScanLog(snapshot, NO_FILTERS, 'en', 1, 100).total, 6);
+  const exportRows = key => rowsAsObjects(analytics.buildTable(key, snapshot, result, NO_FILTERS, 'en'));
+  const summary = exportRows('stand_summary').find(row => row['Paper check-ins']);
+  assert.deepEqual([summary['Check-ins'], summary['Total scans'], summary['Unlinked check-ins']], [3, 0, 2]);
+  assert.equal(exportRows('scan_log').length, 6);
+  assert.equal(exportRows('visits').filter(row => row['Check-in scan ID'] === 'Paper').length, 3);
+  assert.equal(exportRows('participant_services').filter(row => row['User ID'] == null).length, 0);
+  const person = exportRows('participants').find(row => row['User ID'] === 102);
+  assert.deepEqual([person['Total scans'], person['Check-ins'], person['First scan'], person['Last scan']], [0, 1, '', '']);
+  for (const key of ['stand_hourly', 'volunteer_scans']) {
+    assert.equal(exportRows(key).reduce((n, row) => n + row['Total scans'], 0), 6);
+  }
+  const select = opts => analytics.buildAnalytics(snapshot, analytics.parseAnalyticsFilters(opts), 'en');
+  for (const filter of [{ from: '2026-08-09' }, { time_to: '23:59' }, { time_from: '00:00' },
+    { volunteer_ids: '900' }, { scan_type: 'checkout' }, { service_ids: '10' }, { stand_ids: '1' }]) {
+    assert.equal(select(filter).kpis.paper_checkins, 0);
+  }
+  assert.equal(select({ sources: 'web' }).kpis.paper_checkins, 1);
+  assert.equal(select({ search: 'Carla' }).kpis.paper_checkins, 1);
+  const only = select({ stand_ids: '3', to: '2026-08-08', service_ids: 'none' });
+  assert.deepEqual([only.kpis.total_scans, only.kpis.service_visits, only.kpis.attended_beneficiaries], [0, 3, 1]);
+  assert.deepEqual(only.by_hour, []);
+  assert.deepEqual(only.by_volunteer, []);
+});

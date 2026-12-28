@@ -16,7 +16,12 @@ test('registration list and CSV filter active appointments across all pages', as
     CREATE TABLE health_event_registration(id INTEGER PRIMARY KEY, user_id, health_event_id, registration_role, status, source, contact_email, submitted_at);
     CREATE TABLE health_event_slot(id INTEGER PRIMARY KEY, health_event_id, service_key, slot_date, start_time);
     CREATE TABLE health_event_appointment(id INTEGER PRIMARY KEY, registration_id, slot_id, medical_service, status);
-    CREATE TABLE health_event_scan(registration_id, scan_type);
+    CREATE TABLE health_event_scan(id, stand_id, registration_id, scan_type);
+    CREATE TABLE health_event_stand(id, health_event_id);
+    CREATE TABLE health_event_stand_adjustment(id, stand_id, registration_id, excluded_scan_id);
+    INSERT INTO health_event_stand VALUES (10,1),(11,2);
+    INSERT INTO health_event_scan VALUES (50,10,1,'checkin'),(51,10,2,'checkin');
+    INSERT INTO health_event_stand_adjustment VALUES (1,10,1,NULL),(2,10,NULL,51),(3,10,NULL,NULL),(4,11,1,NULL);
     CREATE TABLE health_event_registration_date(registration_id, event_date, priority_service);
     CREATE TABLE health_event_answer(id, registration_id, question_id, answer_text, answer_number, answer_date, other_text);
     CREATE TABLE health_event_answer_option(answer_id, option_id);
@@ -77,10 +82,12 @@ test('registration list and CSV filter active appointments across all pages', as
   const first = await request(flu);
   assert.deepEqual([first.total, first.appointment_total], [2, 3]);
   assert.deepEqual(first.rows.map(r => r.registration_id), [2]);
+  assert.equal(first.rows[0].checkins, 0, 'excluded setup scan');
   assert.doesNotMatch(first.rows[0].appointment_summary, /child immunization/);
   const second = await request({ ...flu, page: 2 });
   assert.deepEqual([second.total, second.appointment_total], [2, 3]);
   assert.deepEqual(second.rows.map(r => r.registration_id), [1]);
+  assert.equal(second.rows[0].checkins, 2, 'scan plus linked paper visit from this event');
   assert.equal(second.rows[0].appointment_summary.split(' | ').length, 2);
   const all = await request();
   assert.equal(all.total, 4);
@@ -98,6 +105,7 @@ test('registration list and CSV filter active appointments across all pages', as
   assert.deepEqual([searched.total, searched.appointment_total], [1, 2]);
   const csv = await request({ ...flu, search: 'Alex' }, '/csv');
   assert.deepEqual(csv.map(row => row['Registration ID']), ['1']);
+  assert.equal(csv[0]['Check-ins'], '2');
   assert.equal(csv[0].Appointments, second.rows[0].appointment_summary);
   assert.deepEqual((await request(flu, '/csv')).map(row => row['Registration ID']), ['2', '1']);
   for (const path of ['', '/csv']) {
