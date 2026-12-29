@@ -1,8 +1,8 @@
 # Dependency and credential maintenance
 
-Use the Node release in `.nvmrc` for installation and deployment. The other
-supported LTS line is 24.x starting at 24.24.0. Install from the lockfile
-with `npm ci`. Run these checks on any dependency change.
+Use Node 26 LTS (26.15.1 or later in the 26.x line) as pinned in `.nvmrc`.
+Keep the NVM default, PM2 interpreter and systemd startup path in sync.
+Install from the lockfile with `npm ci`. Run these checks on any dependency change.
 
 - `npm ls --all`
 - `npm audit --include=dev` and `npm audit --omit=dev`

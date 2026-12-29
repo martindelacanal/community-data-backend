@@ -262,9 +262,9 @@ for command_name in node npm pm2; do
 done
 
 node -e '
-  const [major, minor] = process.versions.node.split(".").map(Number);
-  if (![22, 24].includes(major) || minor < 24) {
-    console.error("[REMOTE ERROR] Actualiza Node a 22.24.0+ o 24.24.0+ antes del deploy; actual: " + process.version);
+  const [major, minor, patch] = process.versions.node.split(".").map(Number);
+  if (major !== 26 || minor < 15 || (minor === 15 && patch < 1)) {
+    console.error("[REMOTE ERROR] Usa Node 26 LTS a partir de 26.15.1 antes del deploy; actual: " + process.version);
     process.exit(1);
   }
 '

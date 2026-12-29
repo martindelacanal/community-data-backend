@@ -39,7 +39,7 @@ function routeSource(method, route) {
 async function serve(t, context, routes, helpers, bootstrap = []) {
   const app = express();
   const router = express.Router();
-  app.use(express.json());
+  require('../utils/requestParsing')(app);
   app.use(router);
   vm.runInContext([...helpers.map(functionSource), ...routes.map(([method, route]) => routeSource(method, route)), ...bootstrap].join('\n'),
     vm.createContext({ router, jwt, process: { env: { JWT_SECRET: secret } },

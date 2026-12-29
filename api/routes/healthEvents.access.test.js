@@ -13,16 +13,16 @@ const jwt = require('jsonwebtoken');
 // integrations that open live database, storage or mail connections.
 const source = fs.readFileSync(path.join(__dirname, 'healthEvents.js'), 'utf8').replace(/\r\n/g, '\n');
 const secret = 'synthetic-health-event-access-test-secret';
-const eventPath = '/health-events/:id(\\\\d+)';
+const eventPath = '/health-events/:id';
 const adminRoutes = [
   ['get', '/health-events'], ['post', '/health-events'],
-  ['post', '/health-events/registrations/:registrationId(\\\\d+)/cancel'],
+  ['post', '/health-events/registrations/:registrationId/cancel'],
   ['put', eventPath], ['get', `${eventPath}/full`], ['put', `${eventPath}/landing`],
   ['post', `${eventPath}/duplicate`],
   ['get', `${eventPath}/participant-emails/audience`], ['post', `${eventPath}/participant-emails`],
   ['post', `${eventPath}/participant-emails/preview`], ['post', `${eventPath}/participant-emails/test`],
-  ['get', `${eventPath}/participant-emails/latest`], ['get', `${eventPath}/participant-emails/:jobId(\\\\d+)`],
-  ['post', `${eventPath}/participant-emails/:jobId(\\\\d+)/retry-failed`],
+  ['get', `${eventPath}/participant-emails/latest`], ['get', `${eventPath}/participant-emails/:jobId`],
+  ['post', `${eventPath}/participant-emails/:jobId/retry-failed`],
 ];
 
 function functionSource(name) {

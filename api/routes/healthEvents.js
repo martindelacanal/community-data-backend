@@ -78,6 +78,20 @@ const { validPrivacyConsent, savePrivacyConsent } = require('../services/volunte
 const { checkoutValidation, validAnswer, readRegistrationAnswers, findEventEntry, recordInferredEntry } = require('../utils/eventCheckout');
 const router = express.Router();
 
+// Express 5 no longer accepts inline patterns in string paths. Skip a
+// non-matching route before its role checks, just as the old paths did.
+for (const name of ['id', 'eventId', 'userId', 'registrationId', 'appointmentId',
+  'scanId', 'standId', 'imageId', 'credentialId', 'jobId']) {
+  router.param(name, (_req, _res, next, value) => {
+    if (!/^\d+$/.test(value)) return next('route');
+    next();
+  });
+}
+router.param('decision', (_req, _res, next, value) => {
+  if (value !== 'approve' && value !== 'reject') return next('route');
+  next();
+});
+
 const bucketName = process.env.BUCKET_NAME;
 const s3 = new S3Client({
   credentials: {
@@ -1301,7 +1315,7 @@ router.get('/health-events/mine', verifyToken, requireBeneficiary, async (req, r
   }
 });
 
-router.post('/health-events/:id(\\d+)/my-reservation', verifyToken, requireBeneficiary, async (req, res) => {
+router.post('/health-events/:id/my-reservation', verifyToken, requireBeneficiary, async (req, res) => {
   res.set('Cache-Control', 'private, no-store');
   try {
     const [[registration]] = await mysqlConnection.promise().query(
@@ -1387,7 +1401,7 @@ async function getRegistrationForUser(eventId, userId, role = 'beneficiary') {
   return rows.length ? rows[0] : null;
 }
 
-router.get('/health-events/:eventId(\\d+)/pending-questions', verifyToken, requireBeneficiary, async (req, res) => {
+router.get('/health-events/:eventId/pending-questions', verifyToken, requireBeneficiary, async (req, res) => {
   try {
     const eventId = Number(req.params.eventId);
     const registration = await getRegistrationForUser(eventId, req.currentUser.id);
@@ -1424,7 +1438,7 @@ router.get('/health-events/:eventId(\\d+)/pending-questions', verifyToken, requi
   }
 });
 
-router.post('/health-events/:eventId(\\d+)/answers', verifyToken, requireBeneficiary, async (req, res) => {
+router.post('/health-events/:eventId/answers', verifyToken, requireBeneficiary, async (req, res) => {
   let connection;
   try {
     const eventId = Number(req.params.eventId);
@@ -1504,7 +1518,7 @@ router.post('/health-events/:eventId(\\d+)/answers', verifyToken, requireBenefic
   }
 });
 
-router.post('/health-events/:eventId(\\d+)/self-register', verifyToken, requireBeneficiary, async (req, res) => {
+router.post('/health-events/:eventId/self-register', verifyToken, requireBeneficiary, async (req, res) => {
   let connection;
   try {
     const eventId = Number(req.params.eventId);
@@ -1540,7 +1554,7 @@ router.post('/health-events/:eventId(\\d+)/self-register', verifyToken, requireB
  * volunteer can type it when the QR cannot be scanned. Shares the PIN pool
  * with food distribution (beneficiary_delivery_pin).
  */
-router.post('/health-events/:eventId(\\d+)/pin', verifyToken, requireBeneficiary, async (req, res) => {
+router.post('/health-events/:eventId/pin', verifyToken, requireBeneficiary, async (req, res) => {
   try {
     const eventId = Number(req.params.eventId);
     const event = await getEventById(eventId);
@@ -2199,7 +2213,7 @@ router.post('/health-events/event-checkout', verifyToken, requireVolunteer, asyn
   } finally { if (connection) connection.release(); }
 });
 
-router.post('/health-events/scan/:scanId(\\d+)/answers', verifyToken, requireVolunteer, async (req, res) => {
+router.post('/health-events/scan/:scanId/answers', verifyToken, requireVolunteer, async (req, res) => {
   let connection;
   try {
     const scanId = Number(req.params.scanId);
@@ -2292,7 +2306,7 @@ router.post('/health-events/scan/:scanId(\\d+)/answers', verifyToken, requireVol
   }
 });
 
-router.get('/health-events/stand/:standId(\\d+)/attending', verifyToken, requireVolunteer, async (req, res) => {
+router.get('/health-events/stand/:standId/attending', verifyToken, requireVolunteer, async (req, res) => {
   try {
     const standId = Number(req.params.standId);
     // El día se resuelve en la zona horaria del EVENTO, igual que el guard de escaneos
@@ -2436,14 +2450,14 @@ function onsiteDesk(handler) {
   };
 }
 
-router.get('/health-events/:id(\\d+)/onsite-options', verifyToken, requireVolunteer, onsiteDesk(
+router.get('/health-events/:id/onsite-options', verifyToken, requireVolunteer, onsiteDesk(
   (pool, req, eventId) => onsiteRegistration.options(pool, req.currentUser, eventId)));
-router.post('/health-events/:id(\\d+)/onsite-lookup', verifyToken, requireVolunteer, onsiteDesk(
+router.post('/health-events/:id/onsite-lookup', verifyToken, requireVolunteer, onsiteDesk(
   (pool, req, eventId) => onsiteRegistration.lookup(pool, req.currentUser, eventId, req.body)));
-router.post('/health-events/:id(\\d+)/onsite-registration', verifyToken, requireVolunteer, onsiteDesk(
+router.post('/health-events/:id/onsite-registration', verifyToken, requireVolunteer, onsiteDesk(
   (pool, req, eventId) => onsiteRegistration.book(pool, req.currentUser, eventId, req.body, createHealthEventUser)));
 
-router.get('/health-events/:id(\\d+)/wristbands', verifyToken, requireVolunteer, async (req, res) => {
+router.get('/health-events/:id/wristbands', verifyToken, requireVolunteer, async (req, res) => {
   try {
     const event = await authorizeWristbandDesk(req, res);
     if (!event) return;
@@ -2495,7 +2509,7 @@ router.get('/health-events/:id(\\d+)/wristbands', verifyToken, requireVolunteer,
   } catch (error) { wristbandFailure(res, error, 'list'); }
 });
 
-router.get('/health-events/:id(\\d+)/wristbands/staff-attendance', verifyToken, requireVolunteer, async (req, res) => {
+router.get('/health-events/:id/wristbands/staff-attendance', verifyToken, requireVolunteer, async (req, res) => {
   try {
     const event = await authorizeWristbandDesk(req, res);
     if (!event) return;
@@ -2515,7 +2529,7 @@ router.get('/health-events/:id(\\d+)/wristbands/staff-attendance', verifyToken, 
   } catch (error) { wristbandFailure(res, error, 'staff attendance'); }
 });
 
-router.post('/health-events/:id(\\d+)/wristbands/assign', verifyToken, requireVolunteer, async (req, res) => {
+router.post('/health-events/:id/wristbands/assign', verifyToken, requireVolunteer, async (req, res) => {
   try {
     const event = await authorizeWristbandDesk(req, res);
     if (!event) return;
@@ -2529,7 +2543,7 @@ router.post('/health-events/:id(\\d+)/wristbands/assign', verifyToken, requireVo
   } catch (error) { wristbandFailure(res, error, 'assign'); }
 });
 
-router.post('/health-events/:id(\\d+)/wristbands/:credentialId(\\d+)/return', verifyToken, requireVolunteer, async (req, res) => {
+router.post('/health-events/:id/wristbands/:credentialId/return', verifyToken, requireVolunteer, async (req, res) => {
   try {
     const event = await authorizeWristbandDesk(req, res);
     if (!event) return;
@@ -2544,7 +2558,7 @@ router.post('/health-events/:id(\\d+)/wristbands/:credentialId(\\d+)/return', ve
   } catch (error) { wristbandFailure(res, error, 'return'); }
 });
 
-router.post('/health-events/:id(\\d+)/wristbands/resolve', verifyToken, requireVolunteer, async (req, res) => {
+router.post('/health-events/:id/wristbands/resolve', verifyToken, requireVolunteer, async (req, res) => {
   try {
     const event = await authorizeWristbandDesk(req, res);
     if (!event) return;
@@ -2615,12 +2629,12 @@ async function assistAtEntry(req, res) {
     if (db) db.release();
   }
 }
-router.route('/health-events/:id(\\d+)/registrants/:registrationId(\\d+)/pending-questions')
+router.route('/health-events/:id/registrants/:registrationId/pending-questions')
   .get(verifyToken, requireVolunteer, assistAtEntry)
   .post(verifyToken, requireVolunteer, assistAtEntry);
 
 /** Paged beneficiary registrant list for entry-stand volunteers (search included). */
-router.get('/health-events/:id(\\d+)/registrants', verifyToken, requireVolunteer, async (req, res) => {
+router.get('/health-events/:id/registrants', verifyToken, requireVolunteer, async (req, res) => {
   res.set('Cache-Control', 'private, no-store');
   try {
     const eventId = Number(req.params.id);
@@ -2685,7 +2699,7 @@ router.get('/health-events/:id(\\d+)/registrants', verifyToken, requireVolunteer
 });
 
 /** Entry-stand volunteers can issue a fresh temporary password. */
-router.put('/health-events/:id(\\d+)/registrants/:userId(\\d+)/reset-password', verifyToken, requireVolunteer, async (req, res) => {
+router.put('/health-events/:id/registrants/:userId/reset-password', verifyToken, requireVolunteer, async (req, res) => {
   try {
     const eventId = Number(req.params.id);
     const userId = Number(req.params.userId);
@@ -2722,7 +2736,7 @@ router.put('/health-events/:id(\\d+)/registrants/:userId(\\d+)/reset-password', 
 // ADMIN ENDPOINTS
 // =====================================================================
 
-router.put('/health-events/:id(\\d+)/participant-intake', verifyToken, requireAdmin, async (req, res) => {
+router.put('/health-events/:id/participant-intake', verifyToken, requireAdmin, async (req, res) => {
   if (typeof req.body?.paused !== 'boolean') return res.status(400).json({ error: 'INVALID_DATA' });
   try {
     const [result] = await mysqlConnection.promise().query(
@@ -2807,7 +2821,7 @@ router.post('/health-events', verifyToken, requireAdmin, async (req, res) => {
   }
 });
 
-router.post('/health-events/:id(\\d+)/duplicate', verifyToken, requireAdmin, async (req, res) => {
+router.post('/health-events/:id/duplicate', verifyToken, requireAdmin, async (req, res) => {
   try {
     const { errors, slug } = validateEventBody(req.body);
     if (errors.length) return res.status(400).json({ error: 'VALIDATION', details: errors });
@@ -2828,7 +2842,7 @@ router.post('/health-events/:id(\\d+)/duplicate', verifyToken, requireAdmin, asy
   }
 });
 
-router.put('/health-events/:id(\\d+)', verifyToken, requireAdmin, async (req, res) => {
+router.put('/health-events/:id', verifyToken, requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const { errors, slug } = validateEventBody(req.body, true);
@@ -2892,7 +2906,7 @@ router.put('/health-events/:id(\\d+)', verifyToken, requireAdmin, async (req, re
   }
 });
 
-router.get('/health-events/:id(\\d+)/full', verifyToken, requireAdmin, async (req, res) => {
+router.get('/health-events/:id/full', verifyToken, requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const event = await getEventById(id);
@@ -2940,7 +2954,7 @@ router.get('/health-events/:id(\\d+)/full', verifyToken, requireAdmin, async (re
   }
 });
 
-router.put('/health-events/:id(\\d+)/landing', verifyToken, requireAdmin, async (req, res) => {
+router.put('/health-events/:id/landing', verifyToken, requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const landing = req.body.landing_json;
@@ -2956,7 +2970,7 @@ router.put('/health-events/:id(\\d+)/landing', verifyToken, requireAdmin, async 
   }
 });
 
-router.post('/health-events/:id(\\d+)/images', verifyToken, requireAdmin, (req, res) => {
+router.post('/health-events/:id/images', verifyToken, requireAdmin, (req, res) => {
   imageUpload(req, res, async (uploadError) => {
     try {
       if (uploadError) {
@@ -2998,7 +3012,7 @@ router.post('/health-events/:id(\\d+)/images', verifyToken, requireAdmin, (req, 
   });
 });
 
-router.put('/health-events/images/:imageId(\\d+)', verifyToken, requireAdmin, async (req, res) => {
+router.put('/health-events/images/:imageId', verifyToken, requireAdmin, async (req, res) => {
   try {
     const imageId = Number(req.params.imageId);
     const [rows] = await mysqlConnection.promise().query(
@@ -3027,7 +3041,7 @@ router.put('/health-events/images/:imageId(\\d+)', verifyToken, requireAdmin, as
   }
 });
 
-router.delete('/health-events/images/:imageId(\\d+)', verifyToken, requireAdmin, async (req, res) => {
+router.delete('/health-events/images/:imageId', verifyToken, requireAdmin, async (req, res) => {
   try {
     const imageId = Number(req.params.imageId);
     const [rows] = await mysqlConnection.promise().query(
@@ -3049,7 +3063,7 @@ router.delete('/health-events/images/:imageId(\\d+)', verifyToken, requireAdmin,
   }
 });
 
-router.put('/health-events/:id(\\d+)/stands', verifyToken, requireAdmin, async (req, res) => {
+router.put('/health-events/:id/stands', verifyToken, requireAdmin, async (req, res) => {
   let connection;
   try {
     const id = Number(req.params.id);
@@ -3132,7 +3146,7 @@ router.put('/health-events/:id(\\d+)/stands', verifyToken, requireAdmin, async (
   }
 });
 
-router.put('/health-events/:id(\\d+)/forms/:audience', verifyToken, requireAdmin, async (req, res) => {
+router.put('/health-events/:id/forms/:audience', verifyToken, requireAdmin, async (req, res) => {
   let connection;
   try {
     const id = Number(req.params.id);
@@ -3366,7 +3380,7 @@ function registrationSelection(eventId, role, query) {
   return { scope: `${from} ${where}`, params, count, groupBy, appointmentSummary };
 }
 
-router.get('/health-events/:id(\\d+)/registrations', verifyToken, requireAdmin, async (req, res) => {
+router.get('/health-events/:id/registrations', verifyToken, requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const role = req.query.role === 'volunteer' ? 'volunteer' : 'beneficiary';
@@ -3414,7 +3428,7 @@ function answerToCsvText(answer, lang) {
  * Full CSV export of one audience's registrations: profile + credentials
  * status + dates/appointments/check-ins + one column per form question.
  */
-router.get('/health-events/:id(\\d+)/registrations/csv', verifyToken, requireAdmin, async (req, res) => {
+router.get('/health-events/:id/registrations/csv', verifyToken, requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const role = req.query.role === 'volunteer' ? 'volunteer' : 'beneficiary';
@@ -3529,7 +3543,7 @@ router.get('/health-events/:id(\\d+)/registrations/csv', verifyToken, requireAdm
   }
 });
 
-router.post('/health-events/registrations/:registrationId(\\d+)/cancel', verifyToken, requireAdmin, async (req, res) => {
+router.post('/health-events/registrations/:registrationId/cancel', verifyToken, requireAdmin, async (req, res) => {
   try {
     const result = await cancelRegistrationAsManager(mysqlConnection.promise(), Number(req.params.registrationId),
       Number(req.currentUser.id), req.body);
@@ -3541,7 +3555,7 @@ router.post('/health-events/registrations/:registrationId(\\d+)/cancel', verifyT
   }
 });
 
-router.post('/health-events/registrations/:registrationId(\\d+)/appointments/:appointmentId(\\d+)/change', verifyToken, requireAdmin, async (req, res) => {
+router.post('/health-events/registrations/:registrationId/appointments/:appointmentId/change', verifyToken, requireAdmin, async (req, res) => {
   try {
     const result = await changeAppointment(mysqlConnection.promise(), Number(req.params.registrationId),
       Number(req.params.appointmentId), req.body, { managerId: Number(req.currentUser.id) });
@@ -3558,7 +3572,7 @@ router.post('/health-events/registrations/:registrationId(\\d+)/appointments/:ap
   }
 });
 
-router.get('/health-events/registrations/:registrationId(\\d+)', verifyToken, requireAdmin, async (req, res) => {
+router.get('/health-events/registrations/:registrationId', verifyToken, requireAdmin, async (req, res) => {
   try {
     const registrationId = Number(req.params.registrationId);
     const [regRows] = await mysqlConnection.promise().query(
@@ -3685,7 +3699,7 @@ async function authorizeInternalVolunteerRegistration(db, managerId, eventId) {
   if (event.enabled !== 'Y' || hasEventEnded(event)) throw new VolunteerRegistrationError('EVENT_INACTIVE', 409);
 }
 
-router.get('/health-events/:id(\\d+)/volunteer-accounts', verifyToken, requireAdmin, async (req, res) => {
+router.get('/health-events/:id/volunteer-accounts', verifyToken, requireAdmin, async (req, res) => {
   res.set('Cache-Control', 'private, no-store');
   let connection;
   try {
@@ -3706,7 +3720,7 @@ router.get('/health-events/:id(\\d+)/volunteer-accounts', verifyToken, requireAd
   }
 });
 
-router.post('/health-events/:id(\\d+)/volunteers', verifyToken, requireAdmin, async (req, res) => {
+router.post('/health-events/:id/volunteers', verifyToken, requireAdmin, async (req, res) => {
   res.set('Cache-Control', 'private, no-store');
   let connection;
   let identityLock;
@@ -3824,7 +3838,8 @@ async function decideVolunteerRegistration(req, res) {
       [req.currentUser.id]);
     if (!manager) throw new VolunteerRegistrationError('FORBIDDEN', 403);
     const result = await reviewVolunteerRegistration(connection,
-      req.params.eventId ? Number(req.params.eventId) : null, Number(req.params.userId), req.params.decision !== 'reject');
+      req.params.eventId ? Number(req.params.eventId) : null, Number(req.params.userId),
+      !req.params.eventId || req.params.decision === 'approve');
     await connection.commit();
     res.json({ approved: result === 'approved', approval_status: result });
   } catch (error) {
@@ -3836,8 +3851,8 @@ async function decideVolunteerRegistration(req, res) {
     if (connection) connection.release();
   }
 }
-router.put('/health-events/:eventId(\\d+)/volunteers/:userId(\\d+)/:decision(approve|reject)', verifyToken, requireAdmin, decideVolunteerRegistration);
-router.put('/health-events/volunteers/:userId(\\d+)/approve', verifyToken, requireAdmin, decideVolunteerRegistration);
+router.put('/health-events/:eventId/volunteers/:userId/:decision', verifyToken, requireAdmin, decideVolunteerRegistration);
+router.put('/health-events/volunteers/:userId/approve', verifyToken, requireAdmin, decideVolunteerRegistration);
 
 // Check the allowed role again when writing in case the account changed.
 async function issueTemporaryPassword(userId, roleId) {
@@ -3852,7 +3867,7 @@ async function issueTemporaryPassword(userId, roleId) {
   return result.affectedRows === 1 ? { username: rows[0].username, password } : null;
 }
 
-router.put('/health-events/volunteers/:userId(\\d+)/reset-password', verifyToken, requireAdmin, async (req, res) => {
+router.put('/health-events/volunteers/:userId/reset-password', verifyToken, requireAdmin, async (req, res) => {
   try {
     const credentials = await issueTemporaryPassword(Number(req.params.userId), 11);
     if (!credentials) {
@@ -3865,7 +3880,7 @@ router.put('/health-events/volunteers/:userId(\\d+)/reset-password', verifyToken
   }
 });
 
-router.put('/health-events/beneficiaries/:userId(\\d+)/reset-password', verifyToken, requireAdmin, async (req, res) => {
+router.put('/health-events/beneficiaries/:userId/reset-password', verifyToken, requireAdmin, async (req, res) => {
   try {
     const credentials = await issueTemporaryPassword(Number(req.params.userId), 5);
     if (!credentials) {
@@ -3895,7 +3910,7 @@ function participantEmailFailure(res, error) {
   return res.status(500).json({ error: 'INTERNAL' });
 }
 
-router.post('/health-events/:id(\\d+)/participant-emails/preview', verifyToken, requireAdmin, async (req, res) => {
+router.post('/health-events/:id/participant-emails/preview', verifyToken, requireAdmin, async (req, res) => {
   res.set('Cache-Control', 'no-store');
   try {
     const draft = await participantEmails.sampleDraft(mysqlConnection.promise(), Number(req.params.id), req.body || {});
@@ -3903,7 +3918,7 @@ router.post('/health-events/:id(\\d+)/participant-emails/preview', verifyToken, 
   } catch (error) { participantEmailFailure(res, error); }
 });
 
-router.post('/health-events/:id(\\d+)/participant-emails/test', verifyToken, requireAdmin, async (req, res) => {
+router.post('/health-events/:id/participant-emails/test', verifyToken, requireAdmin, async (req, res) => {
   try {
     const result = await participantEmails.sendTest(mysqlConnection.promise(), Number(req.params.id), req.body || {},
       require('../email/email').sendHealthEventParticipantEmail);
@@ -3911,32 +3926,32 @@ router.post('/health-events/:id(\\d+)/participant-emails/test', verifyToken, req
   } catch (error) { participantEmailFailure(res, error); }
 });
 
-router.get('/health-events/:id(\\d+)/participant-emails/audience', verifyToken, requireAdmin, async (req, res) => {
+router.get('/health-events/:id/participant-emails/audience', verifyToken, requireAdmin, async (req, res) => {
   try {
     res.json(await participantEmails.previewAudience(mysqlConnection.promise(), Number(req.params.id), req.query.slot_id));
   } catch (error) { participantEmailFailure(res, error); }
 });
 
-router.post('/health-events/:id(\\d+)/participant-emails', verifyToken, requireAdmin, async (req, res) => {
+router.post('/health-events/:id/participant-emails', verifyToken, requireAdmin, async (req, res) => {
   try {
     const job = await participantEmails.enqueue(mysqlConnection.promise(), Number(req.params.id), Number(req.currentUser.id), req.body || {});
     res.status(202).json(job);
   } catch (error) { participantEmailFailure(res, error); }
 });
 
-router.get('/health-events/:id(\\d+)/participant-emails/latest', verifyToken, requireAdmin, async (req, res) => {
+router.get('/health-events/:id/participant-emails/latest', verifyToken, requireAdmin, async (req, res) => {
   try {
     res.json(await participantEmails.getJob(mysqlConnection.promise(), Number(req.params.id)));
   } catch (error) { participantEmailFailure(res, error); }
 });
 
-router.get('/health-events/:id(\\d+)/participant-emails/:jobId(\\d+)', verifyToken, requireAdmin, async (req, res) => {
+router.get('/health-events/:id/participant-emails/:jobId', verifyToken, requireAdmin, async (req, res) => {
   try {
     res.json(await participantEmails.getJob(mysqlConnection.promise(), Number(req.params.id), Number(req.params.jobId)));
   } catch (error) { participantEmailFailure(res, error); }
 });
 
-router.post('/health-events/:id(\\d+)/participant-emails/:jobId(\\d+)/retry-failed', verifyToken, requireAdmin, async (req, res) => {
+router.post('/health-events/:id/participant-emails/:jobId/retry-failed', verifyToken, requireAdmin, async (req, res) => {
   try {
     const job = await participantEmails.retryFailed(mysqlConnection.promise(), Number(req.params.id),
       Number(req.params.jobId), req.body?.retry_generation);
@@ -3969,7 +3984,7 @@ function normalizeNotificationList(rawList) {
   return { list };
 }
 
-router.get('/health-events/:id(\\d+)/notification-recipients', verifyToken, requireAdmin, async (req, res) => {
+router.get('/health-events/:id/notification-recipients', verifyToken, requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const [rows] = await mysqlConnection.promise().query(
@@ -3986,7 +4001,7 @@ router.get('/health-events/:id(\\d+)/notification-recipients', verifyToken, requ
 });
 
 /** Full replace of both lists: body { beneficiary: [{email, language}], volunteer: [...] }. */
-router.put('/health-events/:id(\\d+)/notification-recipients', verifyToken, requireAdmin, async (req, res) => {
+router.put('/health-events/:id/notification-recipients', verifyToken, requireAdmin, async (req, res) => {
   let connection;
   try {
     const id = Number(req.params.id);
@@ -4026,7 +4041,7 @@ router.put('/health-events/:id(\\d+)/notification-recipients', verifyToken, requ
   }
 });
 
-router.put('/health-events/:id(\\d+)/slots', verifyToken, requireAdmin, async (req, res) => {
+router.put('/health-events/:id/slots', verifyToken, requireAdmin, async (req, res) => {
   let connection;
   try {
     const id = Number(req.params.id);
@@ -4084,7 +4099,7 @@ router.put('/health-events/:id(\\d+)/slots', verifyToken, requireAdmin, async (r
   }
 });
 
-router.get('/health-events/:id(\\d+)/metrics-summary', verifyToken, requireAdmin, async (req, res) => {
+router.get('/health-events/:id/metrics-summary', verifyToken, requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
     // Days must be counted in the EVENT's timezone. With the server in UTC a
@@ -4153,7 +4168,7 @@ function analyticsLang(req) {
   return req.query.lang === 'es' ? 'es' : 'en';
 }
 
-router.get('/health-events/:id(\\d+)/analytics', verifyToken, requireAdmin, async (req, res) => {
+router.get('/health-events/:id/analytics', verifyToken, requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const snapshot = await healthEventAnalytics.loadSnapshot(id);
@@ -4168,7 +4183,7 @@ router.get('/health-events/:id(\\d+)/analytics', verifyToken, requireAdmin, asyn
   }
 });
 
-router.get('/health-events/:id(\\d+)/analytics/scan-log', verifyToken, requireAdmin, async (req, res) => {
+router.get('/health-events/:id/analytics/scan-log', verifyToken, requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const snapshot = await healthEventAnalytics.loadSnapshot(id);
@@ -4190,7 +4205,7 @@ router.get('/health-events/:id(\\d+)/analytics/scan-log', verifyToken, requireAd
  * (dataset=workbook). The current filters are applied and stamped into the
  * Summary sheet, so a downloaded file always says what it contains.
  */
-router.get('/health-events/:id(\\d+)/analytics/export', verifyToken, requireAdmin, async (req, res) => {
+router.get('/health-events/:id/analytics/export', verifyToken, requireAdmin, async (req, res) => {
   try {
     const id = Number(req.params.id);
     const dataset = String(req.query.dataset || 'workbook');

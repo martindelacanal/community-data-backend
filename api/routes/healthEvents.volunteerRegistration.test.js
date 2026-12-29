@@ -110,6 +110,16 @@ test('volunteers apply for another clinic with their own login and staff review 
   assert.deepEqual({ ...db.prepare('SELECT email,user_id,COUNT(*) AS total FROM volunteer_privacy_consent').get() },
     { email: 'returning@example.test', user_id: 2, total: 1 });
   assert.equal(status(2, 4), undefined);
+  // These must miss the route before authentication or any approval write.
+  for (const path of ['/2/volunteers/2/other', '/2/volunteers/2/reject-more',
+    '/x/volunteers/2/approve', '/2/volunteers/2.0/approve',
+    '/volunteers/-2/approve', '/2/volunteers/2%2F3/approve']) {
+    const response = await fetch(url + path, { method: 'PUT',
+      headers: { Authorization: 'Bearer ' + manager } });
+    assert.equal(response.status, 404, path);
+    await response.text();
+    assert.equal(status(2, 2), 'pending');
+  }
   assert.equal((await decide(2, 2, 'approve', volunteer)).status, 403);
   assert.equal((await decide(null, 2, 'approve')).status, 409);
   assert.equal((await decide(3, 2, 'approve')).status, 404);
